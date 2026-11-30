@@ -47,6 +47,10 @@ class TelemetryStore:
         if current is None or report.reported_at >= current.reported_at:
             self._reports[report.node_id] = report
 
+    def latest(self, node_id: str) -> NodeReport | None:
+        """The most recent report for one node, whatever its age."""
+        return self._reports.get(node_id)
+
     def snapshot(self, now: float) -> list[NodeView]:
         """Every known node with its declared freshness at ``now``; expired ones excluded."""
         views: list[NodeView] = []
