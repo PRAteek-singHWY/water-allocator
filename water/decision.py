@@ -11,6 +11,11 @@ Rules, in order:
    but is marked ``degraded`` with the reason. A degraded placement must never look
    identical to a clean one downstream.
 
+5. With a ``TrustLedger`` (``water/trust.py``), a node whose earned rating is below the
+   ledger's floor is not given new work, candidates are ranked by score times rating, and
+   a placement on a node rated below ``caution`` is declared degraded. Without a ledger the
+   allocator behaves exactly as before.
+
 The confidence here is a heuristic. Calibrating it (temperature scaling against
 labelled outcomes, ECE gate) is the next step once decisions have ground truth.
 """
@@ -24,6 +29,7 @@ from typing import Any
 from water.intents import WorkflowIntent, validate_intent
 from water.policy import Policy, hard_filter
 from water.telemetry import STALE, NodeView, TelemetryStore
+from water.trust import NEUTRAL, TrustLedger
 
 DEFAULT_TAU = 0.6
 
@@ -34,6 +40,7 @@ class Candidate:
     score: float
     freshness: str
     age_s: float
+    trust: float = NEUTRAL
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,7 @@ def allocate(
     policy: Policy,
     now: float,
     tau: float = DEFAULT_TAU,
+    trust: TrustLedger | None = None,
 ) -> Placement | ReviewItem:
     nodes: list[NodeView] = store.snapshot(now)
     audit: dict[str, Any] = {
@@ -95,11 +103,29 @@ def allocate(
     candidates, rejections = hard_filter(intent, nodes)
     audit["rejected"] = [asdict(r) for r in rejections]
 
-    ranked = sorted(
-        (Candidate(v.node_id, policy.score(intent, v), v.freshness, v.age_s) for v in candidates),
-        key=lambda c: c.score,
-        reverse=True,
-    )
+    scored = [
+        Candidate(
+            v.node_id,
+            policy.score(intent, v),
+            v.freshness,
+            v.age_s,
+            trust.rating(v.node_id, now) if trust else NEUTRAL,
+        )
+        for v in candidates
+    ]
+    if trust:
+        audit["trust"] = {"half_life_s": trust.half_life_s, "floor": trust.floor}
+        distrusted = [c for c in scored if c.trust < trust.floor]
+        audit["rejected"] += [
+            {"node_id": c.node_id, "reason": f"trust:{c.trust:.2f} below floor {trust.floor}"}
+            for c in distrusted
+        ]
+        scored = [c for c in scored if c.trust >= trust.floor]
+        # Rank by fit times earned trust; confidence below still reads the policy fit alone,
+        # so a well-trusted node is preferred but a poor fit is not dressed up as a good one.
+        ranked = sorted(scored, key=lambda c: c.score * c.trust, reverse=True)
+    else:
+        ranked = sorted(scored, key=lambda c: c.score, reverse=True)
     audit["ranked"] = [asdict(c) for c in ranked]
 
     if not ranked:
@@ -134,6 +160,8 @@ def allocate(
     stale_share = sum(1 for c in ranked if c.freshness == STALE) / len(ranked)
     if stale_share >= 0.5:
         reasons.append(f"{stale_share:.0%} of candidates have stale telemetry")
+    if trust and winner.trust < trust.caution:
+        reasons.append(f"winner earned trust {winner.trust:.2f} < caution {trust.caution}")
 
     audit["outcome"] = "placed"
     audit["degraded_reasons"] = reasons

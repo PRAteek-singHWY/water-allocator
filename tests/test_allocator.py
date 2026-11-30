@@ -18,6 +18,7 @@ from water.decision import envelope_json
 from water.policy import hard_filter
 from water.simulate import run_scenario
 from water.telemetry import FRESH, STALE
+from water.trust import NEUTRAL, TrustLedger
 
 
 def _node(nid, site, tier, cpu=0.8, mem=10_000, gpu=False, rtt=None, at=0.0):
@@ -184,3 +185,134 @@ def test_harness_is_deterministic():
     a = run_scenario("liar", seed=7, n_intents=150)
     b = run_scenario("liar", seed=7, n_intents=150)
     assert vars(a) == vars(b)
+
+
+# ---- trace-driven load -------------------------------------------------------
+
+
+def _write_trace(tmp_path, n_machines=4, steps=6):
+    import csv
+
+    p = tmp_path / "trace.csv"
+    with p.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["machine_id", "t_s", "cpu_util", "mem_util"])
+        for m in range(n_machines):
+            for k in range(steps):
+                w.writerow([f"m{m}", k * 600, (0.1 * (m + 1) + 0.05 * k) % 1.0, 0.5])
+    return p
+
+
+def test_trace_loads_and_wraps(tmp_path):
+    from water.traces import load_normalised
+
+    fleet = load_normalised(_write_trace(tmp_path))
+    assert fleet.machine_ids == ["m0", "m1", "m2", "m3"]
+    cpu_free, mem_free = fleet.free("m0", 0)
+    assert cpu_free == pytest.approx(0.9) and mem_free == pytest.approx(0.5)
+    # time beyond the series wraps instead of failing
+    assert fleet.free("m0", 10_000_000)[0] <= 1.0
+
+
+def test_trace_rejects_missing_columns(tmp_path):
+    from water.traces import load_normalised
+
+    p = tmp_path / "bad.csv"
+    p.write_text("machine_id,t_s\nm0,0\n")
+    with pytest.raises(ValueError, match="missing columns"):
+        load_normalised(p)
+
+
+def test_scenarios_run_on_trace_and_keep_privacy_invariant(tmp_path):
+    from water.traces import load_normalised
+
+    trace = load_normalised(_write_trace(tmp_path))
+    for scenario in ("baseline", "stale", "liar", "unlabelled"):
+        m = run_scenario(scenario, seed=11, n_intents=120, trace=trace)
+        assert m.n == 120 and m.privacy_violation == 0
+
+
+def test_normalise_alibaba_scales_percent(tmp_path):
+    from water.traces import load_normalised, normalise_alibaba2018
+
+    raw = tmp_path / "raw.csv"
+    raw.write_text(
+        "machine_id,time_stamp,cpu_util_percent,mem_util_percent\nm_1,0,40,60\nm_1,10,,60\nm_2,0,90,10\n"
+    )
+    out = tmp_path / "norm.csv"
+    assert normalise_alibaba2018(raw, out) == 2  # blank cpu row skipped
+    fleet = load_normalised(out)
+    assert fleet.free("m_1", 0) == (pytest.approx(0.6), pytest.approx(0.4))
+
+
+# ---- earned trust --------------------------------------------------------------
+
+
+def test_unknown_node_starts_neutral_and_failures_lower_it():
+    t = TrustLedger()
+    assert t.rating("n1", now=0) == NEUTRAL
+    t.observe("n1", ok=False, now=0)
+    assert t.rating("n1", now=0) == pytest.approx(1 / 3)
+    t.observe("n1", ok=True, now=0)
+    t.observe("n1", ok=True, now=0)
+    assert t.rating("n1", now=0) == pytest.approx(3 / 5)
+
+
+def test_old_outcomes_fade_back_towards_neutral():
+    t = TrustLedger(half_life_s=100)
+    for _ in range(4):
+        t.observe("n1", ok=False, now=0)
+    low = t.rating("n1", now=0)
+    later = t.rating("n1", now=1_000)  # ten half-lives later
+    assert low < t.floor < later
+    assert later == pytest.approx(NEUTRAL, abs=0.01)
+    assert t.evidence("n1", now=100) == pytest.approx(2.0)
+
+
+def test_ledger_rejects_bad_settings():
+    with pytest.raises(ValueError):
+        TrustLedger(half_life_s=0)
+    with pytest.raises(ValueError):
+        TrustLedger(floor=0.6, caution=0.5)
+
+
+def _two_node_store():
+    store = TelemetryStore(ttl_s=30)
+    store.put(_node("good", "a", "edge", cpu=0.8, at=0.0))
+    store.put(_node("bad", "a", "edge", cpu=0.9, at=0.0))
+    return store
+
+
+def test_distrusted_node_gets_no_new_work_and_is_audited():
+    t = TrustLedger()
+    for _ in range(3):
+        t.observe("bad", ok=False, now=0)
+    d = allocate(_intent(), _two_node_store(), get_policy("weighted"), now=1, tau=0.1, trust=t)
+    assert isinstance(d, Placement) and d.node_id == "good"
+    assert any("trust:" in r["reason"] for r in d.audit["rejected"] if r["node_id"] == "bad")
+
+
+def test_low_but_not_excluded_trust_is_declared_degraded():
+    t = TrustLedger()
+    t.observe("bad", ok=False, now=0)  # rating 1/3: above the floor, below caution
+    store = TelemetryStore(ttl_s=30)
+    store.put(_node("bad", "a", "edge", at=0.0))
+    d = allocate(_intent(), store, get_policy("weighted"), now=1, tau=0.1, trust=t)
+    assert isinstance(d, Placement) and d.degraded
+    assert any("earned trust" in r for r in d.degraded_reasons)
+
+
+def test_without_a_ledger_the_decision_is_unchanged():
+    store = _two_node_store()
+    a = allocate(_intent(), store, get_policy("weighted"), now=1, tau=0.1)
+    b = allocate(_intent(), store, get_policy("weighted"), now=1, tau=0.1, trust=TrustLedger())
+    assert isinstance(a, Placement) and isinstance(b, Placement)
+    assert a.node_id == b.node_id and not b.degraded
+
+
+def test_earned_trust_cuts_liar_misallocation_without_touching_privacy():
+    plain = run_scenario("liar", seed=7, n_intents=300)
+    trusted = run_scenario("liar", seed=7, n_intents=300, trust=TrustLedger())
+    assert trusted.privacy_violation == 0
+    assert trusted.misallocation < plain.misallocation / 3
+    assert trusted.strict_local_misallocation <= plain.strict_local_misallocation
