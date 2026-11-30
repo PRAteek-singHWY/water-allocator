@@ -8,3 +8,6 @@ dist/
 build/
 .venv/
 .DS_Store
+
+# Alibaba 2018 trace has no stated licence: regenerate locally, see fixtures/PROVENANCE.md
+fixtures/alibaba2018_*.csv
