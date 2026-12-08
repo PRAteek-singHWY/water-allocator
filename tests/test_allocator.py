@@ -1,6 +1,8 @@
 """Hermetic tests: no network, no containers, standard library plus pytest."""
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,12 +23,21 @@ from water.telemetry import FRESH, STALE
 from water.trust import NEUTRAL, TrustLedger
 
 
-def _node(nid, site, tier, cpu=0.8, mem=10_000, gpu=False, rtt=None, at=0.0):
+def _node(
+    nid: str,
+    site: str,
+    tier: str,
+    cpu: float = 0.8,
+    mem: float = 10_000,
+    gpu: bool = False,
+    rtt: dict[str, float] | None = None,
+    at: float = 0.0,
+) -> NodeReport:
     return NodeReport(nid, site, tier, cpu, mem, gpu, rtt or {"a": 5.0, "b": 80.0}, reported_at=at)
 
 
-def _intent(**kw):
-    base = {
+def _intent(**kw: Any) -> WorkflowIntent:
+    base: dict[str, Any] = {
         "workflow_id": "wf-1",
         "origin_site": "a",
         "compute": "cpu-light",
@@ -41,12 +52,12 @@ def _intent(**kw):
 # ---- intents -----------------------------------------------------------------
 
 
-def test_validate_flags_missing_privacy_not_as_any():
+def test_validate_flags_missing_privacy_not_as_any() -> None:
     assert "privacy label missing" in validate_intent(_intent(privacy=None))
     assert validate_intent(_intent()) == []
 
 
-def test_validate_rejects_unknown_classes():
+def test_validate_rejects_unknown_classes() -> None:
     probs = validate_intent(_intent(latency="asap", compute="quantum"))
     assert len(probs) == 2
 
@@ -54,7 +65,7 @@ def test_validate_rejects_unknown_classes():
 # ---- telemetry freshness -----------------------------------------------------
 
 
-def test_freshness_transitions_fresh_stale_expired():
+def test_freshness_transitions_fresh_stale_expired() -> None:
     store = TelemetryStore(ttl_s=30)
     store.put(_node("n1", "a", "edge", at=0.0))
     assert store.snapshot(now=10)[0].freshness == FRESH
@@ -62,7 +73,7 @@ def test_freshness_transitions_fresh_stale_expired():
     assert store.snapshot(now=61) == []  # expired: gone, not silently used
 
 
-def test_store_keeps_newest_report_only():
+def test_store_keeps_newest_report_only() -> None:
     store = TelemetryStore(ttl_s=30)
     store.put(_node("n1", "a", "edge", cpu=0.1, at=5.0))
     store.put(_node("n1", "a", "edge", cpu=0.9, at=3.0))  # older, must not overwrite
@@ -72,7 +83,7 @@ def test_store_keeps_newest_report_only():
 # ---- hard constraints --------------------------------------------------------
 
 
-def test_strict_local_removes_every_other_site_before_scoring():
+def test_strict_local_removes_every_other_site_before_scoring() -> None:
     store = TelemetryStore(30)
     for n in (
         _node("a1", "a", "edge"),
@@ -86,7 +97,7 @@ def test_strict_local_removes_every_other_site_before_scoring():
     assert all("strict-local" in r.reason for r in out)
 
 
-def test_edge_only_and_gpu_and_memory_constraints():
+def test_edge_only_and_gpu_and_memory_constraints() -> None:
     store = TelemetryStore(30)
     store.put(_node("edge-nogpu", "a", "edge", gpu=False))
     store.put(_node("cloud-gpu", "cloud", "cloud", gpu=True))
@@ -100,7 +111,7 @@ def test_edge_only_and_gpu_and_memory_constraints():
 # ---- decisions ---------------------------------------------------------------
 
 
-def test_unlabelled_intent_goes_to_review_never_placed():
+def test_unlabelled_intent_goes_to_review_never_placed() -> None:
     store = TelemetryStore(30)
     store.put(_node("a1", "a", "edge"))
     d = allocate(_intent(privacy=None), store, get_policy("weighted"), now=0)
@@ -109,7 +120,7 @@ def test_unlabelled_intent_goes_to_review_never_placed():
     assert d.audit["outcome"] == "review"
 
 
-def test_no_eligible_node_goes_to_review():
+def test_no_eligible_node_goes_to_review() -> None:
     store = TelemetryStore(30)
     store.put(_node("b1", "b", "edge"))
     d = allocate(_intent(privacy="strict-local"), store, get_policy("weighted"), now=0)
@@ -117,7 +128,7 @@ def test_no_eligible_node_goes_to_review():
     assert d.audit["rejected"][0]["node_id"] == "b1"
 
 
-def test_clear_winner_is_placed_with_confidence_and_clean_flag():
+def test_clear_winner_is_placed_with_confidence_and_clean_flag() -> None:
     store = TelemetryStore(30)
     store.put(_node("a1", "a", "edge", cpu=0.95, rtt={"a": 2.0}))
     store.put(_node("b1", "b", "edge", cpu=0.05, rtt={"a": 300.0}))
@@ -127,7 +138,7 @@ def test_clear_winner_is_placed_with_confidence_and_clean_flag():
     assert d.audit["ranked"][0]["node_id"] == "a1"
 
 
-def test_stale_winner_is_placed_but_declared_degraded():
+def test_stale_winner_is_placed_but_declared_degraded() -> None:
     store = TelemetryStore(30)
     store.put(_node("a1", "a", "edge", cpu=0.99, rtt={"a": 1.0}, at=0.0))
     d = allocate(_intent(latency="interactive"), store, get_policy("weighted"), now=40.0, tau=0.3)
@@ -135,7 +146,7 @@ def test_stale_winner_is_placed_but_declared_degraded():
     assert d.degraded is True and any("stale" in r for r in d.degraded_reasons)
 
 
-def test_low_confidence_tie_goes_to_review_with_candidates():
+def test_low_confidence_tie_goes_to_review_with_candidates() -> None:
     store = TelemetryStore(30)
     store.put(_node("a1", "a", "edge", cpu=0.5, rtt={"a": 20.0}))
     store.put(_node("a2", "a", "edge", cpu=0.5, rtt={"a": 20.0}))
@@ -144,7 +155,7 @@ def test_low_confidence_tie_goes_to_review_with_candidates():
     assert {c.node_id for c in d.candidates} == {"a1", "a2"}
 
 
-def test_envelope_is_json_and_carries_inputs():
+def test_envelope_is_json_and_carries_inputs() -> None:
     store = TelemetryStore(30)
     store.put(_node("a1", "a", "edge"))
     d = allocate(_intent(), store, get_policy("weighted"), now=0, tau=0.0)
@@ -153,7 +164,7 @@ def test_envelope_is_json_and_carries_inputs():
     assert env["audit"]["policy"] == "weighted" and "ranked" in env["audit"]
 
 
-def test_policy_registry_and_env_override(monkeypatch):
+def test_policy_registry_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert get_policy("latency-first").name == "latency-first"
     monkeypatch.setenv("WATER_POLICY", "latency-first")
     assert get_policy().name == "latency-first"
@@ -165,23 +176,23 @@ def test_policy_registry_and_env_override(monkeypatch):
 
 
 @pytest.mark.parametrize("scenario", ["baseline", "stale", "liar", "unlabelled"])
-def test_privacy_is_never_violated_when_labelled(scenario):
+def test_privacy_is_never_violated_when_labelled(scenario: str) -> None:
     m = run_scenario(scenario, seed=3, n_intents=200)
     assert m.n == 200
     assert m.privacy_violation == 0
 
 
-def test_unlabelled_scenario_routes_unlabelled_to_review():
+def test_unlabelled_scenario_routes_unlabelled_to_review() -> None:
     m = run_scenario("unlabelled", seed=4, n_intents=200)
     assert m.review_reasons.get("INVALID_OR_UNLABELLED_INTENT", 0) > 0
 
 
-def test_stale_scenario_declares_degradation():
+def test_stale_scenario_declares_degradation() -> None:
     m = run_scenario("stale", seed=5, n_intents=300)
     assert m.degraded > 0
 
 
-def test_harness_is_deterministic():
+def test_harness_is_deterministic() -> None:
     a = run_scenario("liar", seed=7, n_intents=150)
     b = run_scenario("liar", seed=7, n_intents=150)
     assert vars(a) == vars(b)
@@ -190,7 +201,7 @@ def test_harness_is_deterministic():
 # ---- trace-driven load -------------------------------------------------------
 
 
-def _write_trace(tmp_path, n_machines=4, steps=6):
+def _write_trace(tmp_path: Path, n_machines: int = 4, steps: int = 6) -> Path:
     import csv
 
     p = tmp_path / "trace.csv"
@@ -203,7 +214,7 @@ def _write_trace(tmp_path, n_machines=4, steps=6):
     return p
 
 
-def test_trace_loads_and_wraps(tmp_path):
+def test_trace_loads_and_wraps(tmp_path: Path) -> None:
     from water.traces import load_normalised
 
     fleet = load_normalised(_write_trace(tmp_path))
@@ -214,7 +225,7 @@ def test_trace_loads_and_wraps(tmp_path):
     assert fleet.free("m0", 10_000_000)[0] <= 1.0
 
 
-def test_trace_rejects_missing_columns(tmp_path):
+def test_trace_rejects_missing_columns(tmp_path: Path) -> None:
     from water.traces import load_normalised
 
     p = tmp_path / "bad.csv"
@@ -223,7 +234,7 @@ def test_trace_rejects_missing_columns(tmp_path):
         load_normalised(p)
 
 
-def test_scenarios_run_on_trace_and_keep_privacy_invariant(tmp_path):
+def test_scenarios_run_on_trace_and_keep_privacy_invariant(tmp_path: Path) -> None:
     from water.traces import load_normalised
 
     trace = load_normalised(_write_trace(tmp_path))
@@ -232,7 +243,7 @@ def test_scenarios_run_on_trace_and_keep_privacy_invariant(tmp_path):
         assert m.n == 120 and m.privacy_violation == 0
 
 
-def test_normalise_alibaba_scales_percent(tmp_path):
+def test_normalise_alibaba_scales_percent(tmp_path: Path) -> None:
     from water.traces import load_normalised, normalise_alibaba2018
 
     raw = tmp_path / "raw.csv"
@@ -242,13 +253,13 @@ def test_normalise_alibaba_scales_percent(tmp_path):
     out = tmp_path / "norm.csv"
     assert normalise_alibaba2018(raw, out) == 2  # blank cpu row skipped
     fleet = load_normalised(out)
-    assert fleet.free("m_1", 0) == (pytest.approx(0.6), pytest.approx(0.4))
+    assert fleet.free("m_1", 0) == pytest.approx((0.6, 0.4))
 
 
 # ---- earned trust --------------------------------------------------------------
 
 
-def test_unknown_node_starts_neutral_and_failures_lower_it():
+def test_unknown_node_starts_neutral_and_failures_lower_it() -> None:
     t = TrustLedger()
     assert t.rating("n1", now=0) == NEUTRAL
     t.observe("n1", ok=False, now=0)
@@ -258,7 +269,7 @@ def test_unknown_node_starts_neutral_and_failures_lower_it():
     assert t.rating("n1", now=0) == pytest.approx(3 / 5)
 
 
-def test_old_outcomes_fade_back_towards_neutral():
+def test_old_outcomes_fade_back_towards_neutral() -> None:
     t = TrustLedger(half_life_s=100)
     for _ in range(4):
         t.observe("n1", ok=False, now=0)
@@ -269,21 +280,21 @@ def test_old_outcomes_fade_back_towards_neutral():
     assert t.evidence("n1", now=100) == pytest.approx(2.0)
 
 
-def test_ledger_rejects_bad_settings():
+def test_ledger_rejects_bad_settings() -> None:
     with pytest.raises(ValueError):
         TrustLedger(half_life_s=0)
     with pytest.raises(ValueError):
         TrustLedger(floor=0.6, caution=0.5)
 
 
-def _two_node_store():
+def _two_node_store() -> TelemetryStore:
     store = TelemetryStore(ttl_s=30)
     store.put(_node("good", "a", "edge", cpu=0.8, at=0.0))
     store.put(_node("bad", "a", "edge", cpu=0.9, at=0.0))
     return store
 
 
-def test_distrusted_node_gets_no_new_work_and_is_audited():
+def test_distrusted_node_gets_no_new_work_and_is_audited() -> None:
     t = TrustLedger()
     for _ in range(3):
         t.observe("bad", ok=False, now=0)
@@ -292,7 +303,7 @@ def test_distrusted_node_gets_no_new_work_and_is_audited():
     assert any("trust:" in r["reason"] for r in d.audit["rejected"] if r["node_id"] == "bad")
 
 
-def test_low_but_not_excluded_trust_is_declared_degraded():
+def test_low_but_not_excluded_trust_is_declared_degraded() -> None:
     t = TrustLedger()
     t.observe("bad", ok=False, now=0)  # rating 1/3: above the floor, below caution
     store = TelemetryStore(ttl_s=30)
@@ -302,7 +313,7 @@ def test_low_but_not_excluded_trust_is_declared_degraded():
     assert any("earned trust" in r for r in d.degraded_reasons)
 
 
-def test_without_a_ledger_the_decision_is_unchanged():
+def test_without_a_ledger_the_decision_is_unchanged() -> None:
     store = _two_node_store()
     a = allocate(_intent(), store, get_policy("weighted"), now=1, tau=0.1)
     b = allocate(_intent(), store, get_policy("weighted"), now=1, tau=0.1, trust=TrustLedger())
@@ -310,7 +321,7 @@ def test_without_a_ledger_the_decision_is_unchanged():
     assert a.node_id == b.node_id and not b.degraded
 
 
-def test_earned_trust_cuts_liar_misallocation_without_touching_privacy():
+def test_earned_trust_cuts_liar_misallocation_without_touching_privacy() -> None:
     plain = run_scenario("liar", seed=7, n_intents=300)
     trusted = run_scenario("liar", seed=7, n_intents=300, trust=TrustLedger())
     assert trusted.privacy_violation == 0
