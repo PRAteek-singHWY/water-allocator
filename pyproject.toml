@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,15 @@ name = "water-allocator"
 version = "0.0.1"
 description = "Prototype allocation core for WATER (Workflow Allocation Towards Edge Resources): intent, telemetry with declared freshness, pluggable policies, confidence-gated placement or human review, audit envelopes, and an evaluation harness."
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+
+[tool.setuptools]
+packages = ["water"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
