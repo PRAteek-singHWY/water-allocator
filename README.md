@@ -45,6 +45,7 @@ python -m water.simulate --scenario all --seed 1
 | baseline | nothing | placed vs review split |
 | stale | a third of nodes stop reporting | degraded count rises; misallocations must not be silent |
 | liar | a quarter of nodes over-report CPU and memory | misallocation appears; this is the open problem |
+| refuser | a quarter of nodes report the truth and look healthy, but every job sent to them fails | same as liar: no capacity check can see it, only outcomes can |
 | unlabelled | a quarter of intents arrive without a privacy label | all of them land in review |
 
 Metrics: privacy violations against the *true* label (target 0), misallocations against the
@@ -77,6 +78,7 @@ missing piece: verification or trust signals about nodes, independent of what th
   outcomes (below) cuts it sharply, but only after a node has been wrong at least once.
 - Decentralized execution is a first, in-process version (below): every site decides on its
   own and talks only by message, but the sites still share one Python process and one clock.
+- The sample workflows are plain Python functions, not containers yet.
 
 ## Trace-driven node load (real machines instead of random numbers)
 
@@ -169,6 +171,97 @@ What this costs and what it does not do:
 - **Collusion and gaming are out of scope.** A node that behaves well until trusted and then lies
   is slowed down by the decay, not stopped. Sonnek assume independent workers too.
 
+### Compared with Viseu's Proof of Trust
+
+Viseu (Kathiravelu et al., 2022, reference below) already schedules decentralized edge workflows
+with a trust score: **Proof of Trust**, stake x reputation, faded by the age of the peer's last
+heartbeat. A peer starts at reputation 0.5; a served request adds 0.1, an SLA violation takes
+away 0.5. `water/trust.py` re-implements that model (`ViseuPoT`, from Viseu's
+`TrustScoreCalculator.java`) next to the decayed Sonnek ledger, and both are used by the *same*
+allocator with the same floor (0.3) and caution (0.5), so only the trust model changes.
+
+```bash
+python -m water.experiments trust                                         # synthetic fleet
+python -m water.experiments trust --trace fixtures/azure2019_normalised.csv
+python -m water.experiments trust --trace fixtures/alibaba2018_normalised.csv  # regenerate locally
+```
+
+Bad placements, average over seeds 1 to 10 (worst seed in brackets), and how many *working,
+truthfully reporting* nodes each model had shut out by the end of the run. `hybrid` is the
+combined model described below.
+
+| node load | scenario | no trust | decayed Sonnek | Viseu PoT | hybrid | honest nodes shut out (Sonnek / Viseu / hybrid) |
+|---|---|---:|---:|---:|---:|---:|
+| synthetic | liar | 13.0% (31.5%) | 0.6% (2.0%) | 0.4% (1.2%) | 0.5% (1.2%) | 0.0 / 0.0 / 0.0 |
+| Azure 2019 | liar | 10.8% (24.0%) | 0.6% (1.5%) | 0.4% (1.0%) | 0.4% (1.0%) | 0.0 / 0.0 / 0.0 |
+| Alibaba 2018 | liar | 15.4% (33.0%) | 1.2% (2.5%) | 1.0% (2.0%) | 0.9% (2.0%) | 0.0 / 0.5 / 0.2 |
+| Alibaba 2018 | refuser | 11.4% (26.2%) | 1.2% (2.5%) | 1.0% (2.0%) | 0.9% (2.0%) | 0.0 / 0.5 / 0.2 |
+| Alibaba 2018 | baseline (nobody lies) | 0.6% (1.5%) | 0.4% (1.2%) | 0.4% (1.0%) | 0.4% (1.0%) | 0.0 / 0.7 / 0.1 |
+
+Privacy violations: 0 in every run.
+
+- **Viseu's model catches a bad node a little sooner.** One failure costs 0.5 of a 0.5
+  reputation, so the node is out at once; the decayed Sonnek rating needs about two failures.
+- **On real, moving load that same rule also shuts out honest nodes.** With Alibaba load, a node's
+  free capacity drifts between reports, so an honest node sometimes fails a job. Under Viseu's
+  model one such failure removes it for good (reputation only rises with work it no longer gets),
+  and placements drop about 1.5 points. The decay lets it come back, which is also what FIRM's
+  "promoter" does for blacklisted services (Kathiravelu, Grbac and Veiga, 2016).
+- **Neither dominates.** Viseu's rule is stricter and suits peers that can be re-admitted by other
+  means (stake, a ledger); the decay is more forgiving where honest failures are common. That
+  suggested mixing them, which is the hybrid below.
+- **A refusing node looks exactly like a lying one** to the allocator: both are claims that did
+  not hold. With synthetic load the two scenarios give identical numbers; only trace-driven load,
+  where honest reports change, separates them a little. Diomede's architecture notes describe
+  this case in a real system: an Orthanc node in read-only mode answers its health checks but
+  refuses every upload. Diomede now fails over per study; earned trust would also remember it
+  for the next study.
+
+### A hybrid: Viseu's penalty, the ledger's decay
+
+The two models fail in opposite ways. The decayed ledger is too lenient at first: an unknown node
+that fails once rates (0 + 1) / (1 + 2) = 0.33, still above the 0.3 floor, so a lying node gets a
+second job. Viseu is too final: one failure leaves an honest node at 0.1, and it never earns its
+way back because it no longer gets work. What separates the two cases is the **track record**: a
+failure from a node with no history is suspicious; one failure after a run of good jobs is more
+likely bad luck on moving load.
+
+`HybridTrust` keeps the ledger's rating and its decay, and borrows Viseu's asymmetry (Viseu's own
+ratio is 5 : 1, +0.1 for a success against -0.5 for a violation). A failure counts
+`failure_weight` times as much as a success:
+
+    rating = (ok + 1) / (ok + failure_weight * failed + 2)      over decayed counts
+
+| situation | decayed Sonnek | Viseu PoT | hybrid (weight 3) |
+|---|---:|---:|---:|
+| unknown node, fails once | 0.33 (still in) | 0.10 (out) | 0.20 (out) |
+| 3 good jobs, then fails once | 0.67 | 0.30 (on the floor; out by float rounding) | 0.50 (in) |
+| 3 good jobs, then fails twice | 0.57 | 0.10 (out) | 0.36 (in, degraded) |
+| 3 good jobs, then fails three times | 0.50 | 0.10 (out) | 0.29 (out) |
+| out, then 2 half-lives with no news | drifts back to 0.5 | stays out | drifts back, tried again |
+
+With `failure_weight` 1 it *is* the decayed ledger (a test checks this), so the hybrid changes
+exactly one thing. The half-life is the ledger's 600 s.
+
+**How the settings were chosen.** On the synthetic fleet only: weights 2, 3, 5 and half-lives
+120, 300, 600 s all gave 0.45% to 0.65% bad placements in `liar` and shut out no honest node, so
+the synthetic fleet cannot tell them apart. Weight 3 was picked because it is the smallest that
+puts an unknown failing node below the floor with some margin (1/5 = 0.2), while a node with three
+good jobs survives one failure. Azure and Alibaba were then run once with those settings; they
+were not used for tuning.
+
+**What it gives, on the held-out Alibaba load:** it catches as many bad nodes as Viseu (1.5 of 3
+shut out by the end of a `liar` run, against 0.9 for Sonnek), has the fewest bad placements in
+`liar` and `refuser` (0.9%, against 1.0% and 1.2%), and shuts out fewer honest nodes than Viseu (0.1 to 0.4 per run,
+against 0.5 to 0.7). It is **not free**: Sonnek still shuts out the fewest honest nodes (0.0 to
+0.1), and the hybrid places about half a point less work than Sonnek. The differences are small
+and rest on 10 seeds, so this is a trade-off to choose, not a winner. The default stays the
+decayed ledger; the hybrid is `--trust-model hybrid`.
+
+```bash
+python -m water.simulate --scenario all --seed 1 --trust --trust-model hybrid
+```
+
 ## Decentralized execution: three hospitals and a cloud region, no coordinator
 
 The WATER idea asks for a "demonstration of decentralized execution with sample workflows".
@@ -227,6 +320,51 @@ What this shows, and what it does not:
 - **Still one process.** Sites share a Python process and a clock, and the network is a queue.
   The next step is to run each site as its own process speaking the same three messages over
   HTTP, so a site can actually go down.
+- **The delays are in the range of real Alaska links.** The demo uses 3 ms inside a site, 40 ms
+  between hospitals and 90 ms to the cloud. Public RIPE Atlas measurements from five probes in
+  Anchorage, Palmer and Fairbanks (one-hour sample, 2026-12-08) show about 31-60 ms to a Seattle
+  anchor (measurement 17926453) and 100-114 ms to Washington DC (29400470). Source: RIPE Atlas,
+  RIPE NCC, https://atlas.ripe.net. Only these summary numbers are quoted; no RIPE Atlas data is
+  stored in this repository.
+
+## When a site crashes: telling dead from slow
+
+A crashed site stops gossiping, but its last reports stay in every peer's store until they expire,
+and until then peers can keep offering it work. `water/failure.py` adds a failure detector per
+site over the arrival of each peer's telemetry, the same two strategies KathiraveluLab/faultsim
+compares: a **fixed timeout** and **phi accrual** (Hayashibara et al., 2004), which learns each
+peer's normal gap and suspects it when the current silence becomes too unlikely. A suspected site's
+nodes are dropped like a hard constraint. An offer that gets no answer is retried after a timeout.
+
+A crash is not a lie: neither suspicion nor a timed-out offer lowers trust (a test checks this).
+
+```bash
+python -m water.experiments crash
+```
+
+hospital-a crashes at tick 30 of 60 and never returns; every hospital submits a job each tick;
+gossip every 3 ticks, delay 1 tick plus up to `jitter` extra; average over seeds 1 to 10:
+
+| jitter | detector | dead site still looked usable (ticks) | false suspicions of a live site |
+|---:|---|---:|---:|
+| 0 | none (telemetry TTL only) | 18.0 | 0.0 |
+| 0 | fixed timeout (9 ticks) | 8.0 | 0.0 |
+| 0 | phi accrual (threshold 8) | 4.0 | 0.0 |
+| 2 | none | 17.4 | 0.0 |
+| 2 | fixed timeout | 8.3 | 0.0 |
+| 2 | phi accrual | 5.4 | 0.0 |
+| 8 | none | 15.9 | 0.0 |
+| 8 | fixed timeout | 8.2 | 0.0 |
+| 8 | phi accrual | 7.9 | 0.7 |
+
+- **A detector shortens the window in which a dead site still looks usable** from about 18 ticks
+  (until its reports expire) to 4-8.
+- **Phi accrual is fastest on a steady network but raises false alarms on a very jittery one**
+  (0.7 per run at jitter 8), where this fixed timeout happens to be long enough to stay quiet.
+  That trade-off is exactly faultsim's research question; the threshold here is not tuned.
+- **In this demo it barely changes completed jobs** (about 85% either way): little work crosses
+  sites, and the few offers that reach the dead site are retried after the offer timeout, so no
+  job is lost, only delayed. The window matters more when more work crosses sites.
 
 ## How the numbers are produced, and what they are not
 
@@ -250,7 +388,18 @@ Problem framing and lineage
   rather than administratively centralized, allocation and routing first, sample apps as a start).
   https://github.com/healthyinc/WATER/discussions
 - KathiraveluLab/Diomede, docs/architecture.md (telemetry daemon with Redis TTL and a pluggable
-  scorer registry; the shape generalized here). https://github.com/KathiraveluLab/Diomede
+  scorer registry; the shape generalized here; and the read-only node that passes health checks
+  but refuses uploads, the `refuser` scenario). https://github.com/KathiraveluLab/Diomede
+- Kathiravelu, Grbac, Veiga. *A FIRM approach for software-defined service composition.* MIPRO
+  (2016) 565-570. (QoS blacklisting and a promoter that re-admits services; cf. trust decay)
+  https://github.com/KathiraveluLab/FIRM
+- KathiraveluLab/faultsim. *Failure misclassification in distributed clusters under jitter, churn
+  and partitions* (fixed timeout, adaptive timeout, gossip suspicion, phi accrual).
+  https://github.com/KathiraveluLab/faultsim
+- Hayashibara, Defago, Yared, Katayama. *The phi accrual failure detector.* IEEE SRDS (2004).
+  https://doi.org/10.1109/RELDIS.2004.1353004
+- RIPE Atlas, RIPE NCC. Public ping measurements 17926453 and 29400470 (summary numbers only).
+  https://atlas.ripe.net
 
 Compute continuum
 - Ullah et al. *Orchestration in the Cloud-to-Things Compute Continuum: Taxonomy, Survey and

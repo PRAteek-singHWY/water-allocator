@@ -32,3 +32,7 @@ jobs:
         run: |
           python -m water.demo > /dev/null
           python -m water.simulate --scenario all --seed 1 --trust > /dev/null
+          python -m water.simulate --scenario all --seed 1 --trust --trust-model viseu > /dev/null
+          python -m water.simulate --scenario all --seed 1 --trust --trust-model hybrid > /dev/null
+          python -m water.experiments trust --trace fixtures/azure2019_normalised.csv > /dev/null
+          python -m water.experiments crash > /dev/null
