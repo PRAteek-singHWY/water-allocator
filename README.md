@@ -1,5 +1,7 @@
 # water-allocator
 
+[![ci](https://github.com/PRAteek-singHWY/water-allocator/actions/workflows/ci.yml/badge.svg)](https://github.com/PRAteek-singHWY/water-allocator/actions/workflows/ci.yml)
+
 A prototype allocation core for **WATER: Workflow Allocation Towards Edge Resources**
 (https://github.com/healthyinc/WATER), built to explore one question the design threads
 have not asked yet: **what should the allocator do when it cannot trust its own decision?**
@@ -288,7 +290,15 @@ AI assistance (Claude) and then reviewed, tested and run by me, in line with the
 ## Run the tests
 
 ```bash
+pip install -e ".[dev]"
 python -m pytest
+ruff check . && mypy water tests
 ```
 
-Standard library only. Python 3.12+.
+The code itself uses the standard library only. Python 3.12+. CI runs the same checks, plus the
+demo and the simulator, on every push.
+
+## Licence
+
+MIT, see `LICENSE`. The trace samples in `fixtures/` keep their own licences (see
+`fixtures/PROVENANCE.md`).
