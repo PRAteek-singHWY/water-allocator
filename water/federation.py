@@ -5,7 +5,7 @@ workflows". The single allocator in ``water.decision`` becomes one of several pe
 
 - **Each site owns its nodes and is the only one that can start work on them.**
 - **Each site runs its own allocator** over its own ``TelemetryStore`` and its own
-  ``TrustLedger``. There is no global view and no central scheduler.
+  trust model (``water/trust.py``). There is no global view and no central scheduler.
 - **Sites learn about each other only through messages** on a ``Network``:
   ``Telemetry`` (gossip of node reports, every few ticks, arriving late), ``Offer`` (please
   run this job on your node) and ``Result`` (what happened). A ``Site`` never holds a
@@ -34,14 +34,16 @@ from __future__ import annotations
 
 import random
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from water.decision import ReviewItem, allocate
+from water.failure import FailureDetector, make_detector
 from water.intents import WorkflowIntent
 from water.policy import Policy, get_policy
 from water.telemetry import NodeReport, TelemetryStore
-from water.trust import TrustLedger
+from water.trust import TrustModel, make_trust
 from water.workflows import CATALOG
 
 OK, FAILED, BUSY, REFUSED, STARTED = "ok", "failed", "busy", "refused", "started"
@@ -128,19 +130,32 @@ class Node:
 
 @dataclass
 class Network:
-    """The only thing that connects sites. Every message arrives ``delay`` ticks after it is sent."""
+    """The only thing that connects sites.
+
+    Every message arrives ``delay`` ticks after it is sent, plus up to ``jitter`` extra ticks
+    drawn from a seeded generator. Messages to or from a site in ``down`` are lost.
+    """
 
     delay: int = 1
+    jitter: int = 0
+    seed: int = 0
+    down: set[str] = field(default_factory=set)
+    lost: dict[str, int] = field(default_factory=dict)  # message kind -> lost to a down site
     sent: dict[str, int] = field(default_factory=dict)  # message kind -> count
     data_mb_moved: dict[str, float] = field(default_factory=dict)  # privacy label -> MB offered
     _queue: list[tuple[int, int, str, str, Message]] = field(default_factory=list)
     _seq: int = 0
+    _rng: random.Random = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._rng = random.Random(self.seed)
 
     def send(self, src: str, dst: str, msg: Message, now: int) -> None:
         if src == dst:
             raise ValueError("a site does not message itself")
         self._seq += 1
-        self._queue.append((now + self.delay, self._seq, src, dst, msg))
+        extra = self._rng.randint(0, self.jitter) if self.jitter else 0
+        self._queue.append((now + self.delay + extra, self._seq, src, dst, msg))
         kind = type(msg).__name__
         self.sent[kind] = self.sent.get(kind, 0) + 1
         if isinstance(msg, Offer):
@@ -152,7 +167,14 @@ class Network:
     def deliver(self, now: int) -> list[tuple[str, str, Message]]:
         due = sorted((q for q in self._queue if q[0] <= now), key=lambda q: (q[0], q[1]))
         self._queue = [q for q in self._queue if q[0] > now]
-        return [(src, dst, msg) for _, _, src, dst, msg in due]
+        out = []
+        for _, _, src, dst, msg in due:
+            if src in self.down or dst in self.down:
+                kind = type(msg).__name__
+                self.lost[kind] = self.lost.get(kind, 0) + 1
+                continue
+            out.append((src, dst, msg))
+        return out
 
 
 @dataclass(frozen=True)
@@ -179,6 +201,8 @@ class SiteStats:
     refused_by_peer: int = 0
     hosted_for_peers: int = 0
     refused_offers: int = 0
+    timed_out: int = 0  # remote offers that never got an answer (the owner may have crashed)
+    offers_to_suspected: int = 0  # never happens with a detector: suspected sites are excluded
     review: dict[str, int] = field(default_factory=dict)
 
 
@@ -195,9 +219,11 @@ class Site:
         *,
         tau: float = 0.6,
         ttl: float = 10.0,
-        trust: TrustLedger | None = None,
+        trust: TrustModel | None = None,
         gossip_every: int = 3,
         max_attempts: int = 3,
+        detector: FailureDetector | None = None,
+        offer_timeout: int = 10,
     ) -> None:
         for n in nodes:
             if n.site != name:
@@ -212,6 +238,11 @@ class Site:
         self.store = TelemetryStore(ttl_s=ttl)
         self.gossip_every = gossip_every
         self.max_attempts = max_attempts
+        self.detector = detector
+        self.offer_timeout = offer_timeout
+        self.offered_at: dict[str, int] = {}  # job_id -> tick a remote offer was sent
+        self.suspected_since: dict[str, int] = {}  # peer -> tick this site began suspecting it
+        self.suspicion_log: list[tuple[int, str]] = []  # (tick, peer) each time suspicion starts
         self.queue: deque[Job] = deque()
         self.in_flight: dict[str, Job] = {}
         self.outputs: dict[str, dict[str, Any]] = {}
@@ -230,6 +261,10 @@ class Site:
     def receive(self, src: str, msg: Message, now: int) -> None:
         if isinstance(msg, Telemetry):
             self.store.put(msg.report)
+            if self.trust:
+                self.trust.heartbeat(msg.report.node_id, float(now))
+            if self.detector:
+                self.detector.heartbeat(src, float(now))
         elif isinstance(msg, Offer):
             self._host(src, msg, now)
         else:
@@ -238,7 +273,36 @@ class Site:
     def tick(self, now: int) -> None:
         self._finish_jobs(now)
         self._report(now)
+        self._check_peers(now)
+        self._expire_offers(now)
         self._allocate_queue(now)
+
+    def _check_peers(self, now: int) -> None:
+        if not self.detector:
+            return
+        for peer in self.peers:
+            if self.detector.suspected(peer, float(now)):
+                if peer not in self.suspected_since:
+                    self.suspected_since[peer] = now
+                    self.suspicion_log.append((now, peer))
+                    self.events.append(f"t={now} {self.name} suspects {peer} is down")
+            elif peer in self.suspected_since:
+                del self.suspected_since[peer]
+                self.events.append(f"t={now} {self.name} hears from {peer} again")
+
+    def _expire_offers(self, now: int) -> None:
+        """An offer with no answer after ``offer_timeout`` ticks is retried elsewhere. No trust
+        penalty: silence is not a false claim, the owner may simply have crashed."""
+        for job_id, sent in list(self.offered_at.items()):
+            if now - sent < self.offer_timeout:
+                continue
+            del self.offered_at[job_id]
+            job = self.in_flight.pop(job_id, None)
+            if job is None:
+                continue
+            self.stats.timed_out += 1
+            self.events.append(f"t={now} {self.name} got no answer for {job_id}; retrying")
+            self._retry(job, now)
 
     # ---- own nodes ----------------------------------------------------------------------
 
@@ -246,6 +310,8 @@ class Site:
         reports = [n.report(now) for n in self.nodes.values()]
         for r in reports:
             self.store.put(r)
+            if self.trust:
+                self.trust.heartbeat(r.node_id, float(now))
         if now % self.gossip_every == 0:
             for peer in self.peers:
                 for r in reports:
@@ -307,7 +373,13 @@ class Site:
         pending, self.queue = self.queue, deque()
         for job in pending:
             decision = allocate(
-                job.intent, self.store, self.policy, now=float(now), tau=self.tau, trust=self.trust
+                job.intent,
+                self.store,
+                self.policy,
+                now=float(now),
+                tau=self.tau,
+                trust=self.trust,
+                exclude_sites=frozenset(self.suspected_since),
             )
             if isinstance(decision, ReviewItem):
                 self._to_review(job, decision.reason_code, now)
@@ -323,6 +395,9 @@ class Site:
                 self._execute(job, decision.node_id, now)
             else:
                 self.stats.placed_remote += 1
+                if owner in self.suspected_since:
+                    self.stats.offers_to_suspected += 1
+                self.offered_at[job.job_id] = now
                 self.network.send(self.name, owner, Offer(job, decision.node_id), now)
 
     def _reserve(self, node_id: str, job: Job) -> str:
@@ -342,8 +417,9 @@ class Site:
 
     def _on_result(self, result: Result, now: int) -> None:
         job = self.in_flight.pop(result.job_id, None)
+        self.offered_at.pop(result.job_id, None)
         if job is None:
-            return
+            return  # an answer that arrived after we had already given up and retried
         if result.outcome == OK:
             self.stats.completed += 1
             self.outputs[job.job_id] = result.output
@@ -390,12 +466,20 @@ class Federation:
     network: Network
     now: int = 0
 
+    def crash(self, name: str) -> None:
+        """Stop a site: it no longer ticks, gossips or answers, and messages to it are lost."""
+        self.network.down.add(name)
+
+    def recover(self, name: str) -> None:
+        self.network.down.discard(name)
+
     def step(self) -> None:
         self.now += 1
         for src, dst, msg in self.network.deliver(self.now):
             self.sites[dst].receive(src, msg, self.now)
-        for site in self.sites.values():
-            site.tick(self.now)
+        for name, site in self.sites.items():
+            if name not in self.network.down:
+                site.tick(self.now)
 
 
 # ---- the demo topology ------------------------------------------------------------------
@@ -450,10 +534,22 @@ MIX: dict[str, tuple[tuple[str, float], ...]] = {
 
 
 def build_federation(
-    *, trust: bool = True, half_life: float = 60.0, tau: float = 0.6, net_delay: int = 1
+    *,
+    trust: bool = True,
+    half_life: float = 60.0,
+    tau: float = 0.6,
+    net_delay: int = 1,
+    trust_model: str = "sonnek",
+    detector: str = "none",
+    jitter: int = 0,
+    net_seed: int = 0,
 ) -> Federation:
-    network = Network(delay=net_delay)
+    network = Network(delay=net_delay, jitter=jitter, seed=net_seed)
     names = [*HOSPITALS, CLOUD]
+    # long enough for the longest job plus the slowest offer and answer, so a slow peer is
+    # not mistaken for a dead one by the offer timeout itself
+    longest = max(spec.duration for spec in CATALOG.values())
+    offer_timeout = longest + 2 * (net_delay + jitter) + 2
     sites = {
         name: Site(
             name,
@@ -462,7 +558,9 @@ def build_federation(
             network,
             get_policy("weighted"),
             tau=tau,
-            trust=TrustLedger(half_life_s=half_life) if trust else None,
+            trust=make_trust(trust_model, half_life_s=half_life) if trust else None,
+            detector=make_detector(detector),
+            offer_timeout=offer_timeout,
         )
         for name, nodes in demo_nodes().items()
     }
@@ -500,15 +598,27 @@ def run_demo(
     trust: bool = True,
     rate: float = 0.8,
     drain: int = 15,
+    crash: str | None = None,
+    crash_at: int = 30,
+    observer: Callable[[Federation], None] | None = None,
     **kw: Any,
 ) -> Federation:
-    """Submit the workload over ``ticks``, then keep stepping ``drain`` ticks so jobs finish."""
+    """Submit the workload over ``ticks``, then keep stepping ``drain`` ticks so jobs finish.
+
+    With ``crash`` set, that site stops at tick ``crash_at`` and never comes back; jobs it would
+    have submitted after that are not submitted.
+    """
     fed = build_federation(trust=trust, **kw)
     by_tick: dict[int, list[tuple[str, Job]]] = {}
     for t, site, job in demo_workload(seed, ticks, rate):
         by_tick.setdefault(t, []).append((site, job))
     for _ in range(ticks + drain):
+        if crash and fed.now + 1 == crash_at:
+            fed.crash(crash)
         for site, job in by_tick.get(fed.now + 1, []):
-            fed.sites[site].submit(job)
+            if site not in fed.network.down:
+                fed.sites[site].submit(job)
         fed.step()
+        if observer:
+            observer(fed)
     return fed

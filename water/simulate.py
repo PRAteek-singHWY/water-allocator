@@ -4,6 +4,10 @@ Scenarios inject the failures nobody plans for:
   baseline        every node reports on time and truthfully
   stale           a share of nodes stop reporting; their last report ages past the TTL
   liar            a share of nodes over-report free CPU and memory
+  refuser         a share of nodes report honestly and look healthy, but every job sent to
+                  them fails (the case Diomede's architecture notes describe: a node that
+                  answers its health checks but refuses uploads). Its reports are true, so no
+                  capacity check can catch it; only outcomes can.
   unlabelled      a share of intents arrive without a privacy label
 
 Metrics (ground truth is the simulator's hidden state):
@@ -12,12 +16,15 @@ Metrics (ground truth is the simulator's hidden state):
   misallocation                placed on a node whose TRUE state cannot run it
   silent_misallocation         misallocation on a placement NOT marked degraded (the bad kind)
 
-With ``--trust`` every scenario also runs with a ``TrustLedger``: when a placed job's outcome
+With ``--trust`` every scenario also runs with a trust model (``--trust-model sonnek`` is the
+decayed Sonnek ledger, ``viseu`` is Viseu's Proof of Trust, ``hybrid`` is Viseu's penalty with
+the ledger's decay): when a placed job's outcome
 comes back (``--feedback-delay`` ticks later), the origin site records whether the node's
 claim held. No job is re-run anywhere and no data moves; the only evidence is the outcome of
 the placement itself. ``misalloc. 2nd half`` shows whether the allocator learned.
 
-Run:  python -m water.simulate --scenario all --seed 1 [--trust]
+Run:  python -m water.simulate --scenario all --seed 1 [--trust [--trust-model viseu]]
+Many seeds and every model at once: python -m water.experiments trust
 """
 
 from __future__ import annotations
@@ -33,10 +40,11 @@ from water.intents import COMPUTE_CLASSES, LATENCY_CLASSES, PRIVACY_LEVELS, Work
 from water.policy import get_policy
 from water.telemetry import NodeReport, TelemetryStore
 from water.traces import TraceFleet, load_normalised
-from water.trust import TrustLedger
+from water.trust import TRUST_MODELS, TrustModel, make_trust
 
 SITES = ("site-a", "site-b", "site-c")
 TTL_S = 30.0
+SCENARIOS = ("baseline", "stale", "liar", "refuser", "unlabelled")
 
 
 @dataclass
@@ -48,6 +56,7 @@ class TrueNode:
     trace_machine: str | None = None  # when set, load comes from the trace, not random
     mem_capacity_mb: float = 0.0
     lying: bool = False
+    refuses: bool = False  # looks healthy, reports the truth, but every job sent to it fails
 
 
 @dataclass
@@ -61,6 +70,9 @@ class Metrics:
     silent_misallocation: int = 0
     misallocation_second_half: int = 0
     strict_local_misallocation: int = 0
+    honest_excluded: int = 0  # working, truthfully reporting nodes the trust model shut out
+    bad_excluded: int = 0  # lying or refusing nodes the trust model ended up refusing to use
+    bad_nodes: int = 0
     review_reasons: dict[str, int] = field(default_factory=dict)
 
     def rate(self, k: int) -> float:
@@ -142,7 +154,7 @@ def run_scenario(
     policy_name: str = "weighted",
     tau: float = 0.6,
     trace: TraceFleet | None = None,
-    trust: TrustLedger | None = None,
+    trust: TrustModel | None = None,
     feedback_delay: int = 5,
 ) -> Metrics:
     rng = random.Random(seed)
@@ -176,6 +188,9 @@ def run_scenario(
             node.lying = True
             node.true_cpu_free = 0.02
             node.true_mem_free_mb = 100.0  # claims stay as originally reported: it lies
+    elif name == "refuser":
+        for node in rng.sample(fleet, k=max(1, len(fleet) // 4)):
+            node.refuses = True  # reports stay honest; the node just does not run the work
     elif name == "unlabelled":
         unlabelled_share = 0.25
     elif name != "baseline":
@@ -204,6 +219,8 @@ def run_scenario(
                             r.node_id, r.site, r.tier, cpu, mem, r.gpu, r.rtt_ms, reported_at=now
                         )
                     )
+                    if trust:
+                        trust.heartbeat(r.node_id, now)
         if trust:
             for due, nid, ok in [p for p in pending if p[0] <= i]:
                 trust.observe(nid, ok, now)
@@ -224,7 +241,7 @@ def run_scenario(
             m.degraded += 1
         if violates_privacy(true_priv, intent, node):
             m.privacy_violation += 1
-        failed = cannot_run(intent, node)
+        failed = node.refuses or cannot_run(intent, node)
         if trust:
             pending.append((i + feedback_delay, node.report.node_id, not failed))
         if failed:
@@ -235,6 +252,14 @@ def run_scenario(
                 m.misallocation_second_half += 1
             if true_priv == "strict-local":
                 m.strict_local_misallocation += 1
+    m.bad_nodes = sum(1 for n in fleet if n.lying or n.refuses)
+    if trust:
+        for node in fleet:
+            if trust.rating(node.report.node_id, now) < trust.floor:
+                if node.lying or node.refuses:
+                    m.bad_excluded += 1
+                elif node.reporting:
+                    m.honest_excluded += 1  # a working, truthful node that lost its work
     return m
 
 
@@ -266,7 +291,7 @@ def render(results: dict[str, Metrics]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="WATER allocator evaluation harness")
-    ap.add_argument("--scenario", default="all", help="baseline|stale|liar|unlabelled|all")
+    ap.add_argument("--scenario", default="all", help="baseline|stale|liar|refuser|unlabelled|all")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--n", type=int, default=400)
     ap.add_argument("--policy", default="weighted")
@@ -284,21 +309,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--feedback-delay", type=int, default=5, help="ticks until an outcome is seen")
     ap.add_argument("--half-life", type=float, default=600.0, help="trust half-life in seconds")
+    ap.add_argument(
+        "--trust-model",
+        default="sonnek",
+        choices=TRUST_MODELS,
+        help=(
+            "sonnek: decayed Sonnek ledger (default); viseu: Viseu's Proof of Trust; "
+            "hybrid: Viseu's penalty with the ledger's decay"
+        ),
+    )
     a = ap.parse_args(argv)
     trace = load_normalised(a.trace) if a.trace else None
-    names = ["baseline", "stale", "liar", "unlabelled"] if a.scenario == "all" else [a.scenario]
+    names = list(SCENARIOS) if a.scenario == "all" else [a.scenario]
     results: dict[str, Metrics] = {}
     for n in names:
         results[n] = run_scenario(n, a.seed, a.n, a.policy, a.tau, trace=trace)
         if a.trust:
-            results[f"{n} + trust"] = run_scenario(
+            results[f"{n} + trust ({a.trust_model})"] = run_scenario(
                 n,
                 a.seed,
                 a.n,
                 a.policy,
                 a.tau,
                 trace=trace,
-                trust=TrustLedger(half_life_s=a.half_life),
+                trust=make_trust(a.trust_model, half_life_s=a.half_life),
                 feedback_delay=a.feedback_delay,
             )
     if trace:

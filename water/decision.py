@@ -11,10 +11,13 @@ Rules, in order:
    but is marked ``degraded`` with the reason. A degraded placement must never look
    identical to a clean one downstream.
 
-5. With a ``TrustLedger`` (``water/trust.py``), a node whose earned rating is below the
-   ledger's floor is not given new work, candidates are ranked by score times rating, and
-   a placement on a node rated below ``caution`` is declared degraded. Without a ledger the
-   allocator behaves exactly as before.
+5. With a trust model (``water/trust.py``: decayed Sonnek or Viseu's Proof of Trust), a node
+   whose rating is below the model's floor is not given new work, candidates are ranked by
+   score times rating, and a placement on a node rated below ``caution`` is declared
+   degraded. Without a trust model the allocator behaves exactly as before.
+6. Nodes at a site the caller suspects is down (``exclude_sites``, from a failure detector in
+   ``water/failure.py``) are removed like a hard constraint. A crashed site is not a lying one,
+   so this never touches trust.
 
 The confidence here is a heuristic. Calibrating it (temperature scaling against
 labelled outcomes, ECE gate) is the next step once decisions have ground truth.
@@ -29,7 +32,7 @@ from typing import Any
 from water.intents import WorkflowIntent, validate_intent
 from water.policy import Policy, hard_filter
 from water.telemetry import STALE, NodeView, TelemetryStore
-from water.trust import NEUTRAL, TrustLedger
+from water.trust import NEUTRAL, TrustModel
 
 DEFAULT_TAU = 0.6
 
@@ -80,7 +83,8 @@ def allocate(
     policy: Policy,
     now: float,
     tau: float = DEFAULT_TAU,
-    trust: TrustLedger | None = None,
+    trust: TrustModel | None = None,
+    exclude_sites: frozenset[str] = frozenset(),
 ) -> Placement | ReviewItem:
     nodes: list[NodeView] = store.snapshot(now)
     audit: dict[str, Any] = {
@@ -102,6 +106,14 @@ def allocate(
 
     candidates, rejections = hard_filter(intent, nodes)
     audit["rejected"] = [asdict(r) for r in rejections]
+    if exclude_sites:
+        audit["suspected_down"] = sorted(exclude_sites)
+        audit["rejected"] += [
+            {"node_id": v.node_id, "reason": f"site {v.report.site} suspected down"}
+            for v in candidates
+            if v.report.site in exclude_sites
+        ]
+        candidates = [v for v in candidates if v.report.site not in exclude_sites]
 
     scored = [
         Candidate(
@@ -114,7 +126,7 @@ def allocate(
         for v in candidates
     ]
     if trust:
-        audit["trust"] = {"half_life_s": trust.half_life_s, "floor": trust.floor}
+        audit["trust"] = trust.describe()
         distrusted = [c for c in scored if c.trust < trust.floor]
         audit["rejected"] += [
             {"node_id": c.node_id, "reason": f"trust:{c.trust:.2f} below floor {trust.floor}"}
