@@ -82,8 +82,8 @@ missing piece: verification or trust signals about nodes, independent of what th
   labelled outcomes with an ECE gate is the next step, not done here.
 - The `liar` scenario shows the limit of self-reported telemetry. Earned trust from placement
   outcomes (below) cuts it sharply, but only after a node has been wrong at least once.
-- Decentralized execution is a first, in-process version (below): every site decides on its
-  own and talks only by message, but the sites still share one Python process and one clock.
+- Decentralized execution runs in two forms (below): in one process for experiments, and as
+  separate processes talking HTTP on one machine. Not yet across real machines or containers.
 - The sample workflows are plain Python functions, not containers yet.
 - It places **one job at a time** on one node. A workflow made of several parts that exchange
   data while running is not modelled: the intent cannot say whether its parts make a one-way
@@ -376,6 +376,105 @@ gossip every 3 ticks, delay 1 tick plus up to `jitter` extra; average over seeds
 - **In this demo it barely changes completed jobs** (about 85% either way): little work crosses
   sites, and the few offers that reach the dead site are retried after the offer timeout, so no
   job is lost, only delayed. The window matters more when more work crosses sites.
+
+## Each site as its own process, over real HTTP
+
+Everything above runs inside one Python process with one clock. `water/peer.py` runs the **same
+`Site`** (same allocator, trust model, failure detector and privacy checks) as its own
+operating-system process, and `water/cluster.py` starts the three hospitals and the cloud that
+way on one machine:
+
+- **No shared memory.** Sites talk only by HTTP: a JSON envelope per message (`water/wire.py`),
+  batched per peer. A receiving site rebuilds each message field by field and rejects anything it
+  cannot trust (unknown kind or workflow, wrong type, a missing privacy label filled in by
+  guessing, a sender that is not a known peer, another wire version).
+- **No shared clock object.** Each process reads its own system clock against an agreed start
+  time. On one machine that is the same kernel clock; across machines it would rely on NTP.
+- **A real crash.** The launcher kills one hospital with `SIGKILL`: no goodbye message, its port
+  simply stops answering. The others find out the only way a real site could, from silence
+  (phi accrual on gossip arrival times).
+- **The launcher decides nothing.** It starts the processes, pulls the plug on one, reads each
+  site's `/status` at the end and checks the invariants. The exit code is 0 only if all pass.
+
+```bash
+python -m water.cluster                  # or: water-cluster, after pip install -e .
+python -m water.cluster --no-crash
+python -m water.cluster --logs runs/latest   # keep each site's event log and summary.json
+```
+
+One real run (macOS, Python 3.13), verbatim:
+
+```
+WATER: 4 sites as separate processes, HTTP on 127.0.0.1, 0.1 s per tick; workload seed 1, 60 ticks; hospital-a will be killed 30 ticks in
+  hospital-a  pid 39890   http://127.0.0.1:58618
+  hospital-b  pid 39891   http://127.0.0.1:58619
+  clinic-c    pid 39892   http://127.0.0.1:58620
+  cloud       pid 39893   http://127.0.0.1:58621
+tick 45: killed hospital-a (pid 39890) with SIGKILL
+
+| site | submitted | done | review | sent to peers | hosted for peers | failed claims | timed out | messages sent / lost | trust in liar |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| hospital-a (killed) | 27 | 24 | 1 | 0 | 1 | 0 | 0 | 97 / 0 | 0.5 |
+| hospital-b | 49 | 44 | 5 | 5 | 1 | 1 | 0 | 211 / 38 | 0.42 |
+| clinic-c | 51 | 50 | 1 | 2 | 0 | 1 | 0 | 104 / 19 | 0.412 |
+| cloud | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 208 / 38 | 0.5 |
+
+hospital-a's row is its last /status before it was killed.
+
+Key events (from each site's own log):
+  t=20 hospital-a held hospital-a/risk-scoring/0011 for a human: no privacy label
+  t=49 clinic-c suspects hospital-a is down
+  t=49 cloud suspects hospital-a is down
+  t=49 hospital-b suspects hospital-a is down
+
+Checks:
+  PASS  separate processes: 4 processes, 4 ports, 4 answered /health
+  PASS  privacy: strict-local jobs run at another site: 0; strict-local MB offered to another site: 0; MB offered by label: {'any': 8000, 'edge-only': 4500}
+  PASS  nothing lost: hospital-b: 49 = 44 done + 5 review, 0 left; clinic-c: 51 = 50 done + 1 review, 0 left
+  PASS  crash detected: all 3 live sites suspected hospital-a, 4 to 4 ticks after the crash
+  PASS  no false alarms: none
+
+Logs and summary.json: runs/latest
+```
+
+The same workload in the in-process simulator (`run_demo(1, 60, crash="hospital-a",
+detector="phi")`) gives the same totals for the live hospitals (hospital-b 49 submitted, 44 done,
+5 to review; clinic-c 51, 50, 1). Real timing changes the details from run to run: which node a
+job lands on, how fast trust in the lying node falls, and when the crash is noticed.
+
+| | in-process simulator | separate processes (11 runs) |
+|---|---:|---:|
+| crash noticed by every live site | 4 ticks | 3 to 9 ticks |
+| false alarms | 0 | 0 (including 3 clusters run at once on one laptop) |
+| strict-local jobs that left their hospital | 0 | 0 |
+| jobs lost at live hospitals | 0 | 0 |
+| messages lost | only those addressed to the dead site | only gossip addressed to the dead site |
+
+Real gossip arrives less regularly than the simulator's, so phi accrual learns a wider spread and
+waits a little longer before it suspects a site. That is the detector working as designed, not a
+fault.
+
+**Look inside a running site.** Every site answers on its own port:
+
+```bash
+curl -s http://127.0.0.1:<port>/health     # {"site": "hospital-b", "ok": true}
+curl -s http://127.0.0.1:<port>/status     # counts, trust ratings, suspected peers, messages
+curl -s -X POST -d '{"workflow": "risk-scoring"}' http://127.0.0.1:<port>/submit
+```
+
+**CI** runs `python -m water.cluster` on every push and keeps each site's log and
+`summary.json` as a downloadable artifact (`cluster-run-py3.12`, `cluster-run-py3.13`), so any
+run can be checked, not just this one.
+
+What this still does not show:
+
+- **One machine.** Loopback HTTP is real sockets and real serialisation, but not real distance:
+  messages take well under a millisecond. Containers with injected delays (from measured round
+  trips such as the RIPE Atlas numbers above) are the next step.
+- **No authentication.** A site believes the sender named in an envelope if it is a known peer.
+  Signed envelopes or mutual TLS come before this leaves a test bed.
+- **A crashed site stays down.** Restarting it, and what it should remember, is not handled yet.
+- **The sample workflows run inside the site's process,** as Python functions, not as containers.
 
 ## How the numbers are produced, and what they are not
 

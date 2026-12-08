@@ -14,8 +14,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
@@ -36,3 +36,11 @@ jobs:
           python -m water.simulate --scenario all --seed 1 --trust --trust-model hybrid > /dev/null
           python -m water.experiments trust --trace fixtures/azure2019_normalised.csv > /dev/null
           python -m water.experiments crash > /dev/null
+      - name: Four sites as separate processes, one killed mid-run
+        run: python -m water.cluster --logs cluster-run
+      - name: Keep each site's log as proof of the run
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-run-py${{ matrix.python-version }}
+          path: cluster-run/
