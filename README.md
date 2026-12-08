@@ -59,10 +59,16 @@ which is the number this design exists to drive down.
 | baseline | 400 | 306 | 94 | 0 | 0.0% | 0.0% | 0.0% | LOW_CONFIDENCE=36, NO_ELIGIBLE_NODE=58 |
 | stale | 400 | 242 | 158 | 15 | 0.0% | 2.2% | 2.2% | LOW_CONFIDENCE=74, NO_ELIGIBLE_NODE=84 |
 | liar | 400 | 306 | 94 | 0 | 0.0% | 17.8% | 17.8% | LOW_CONFIDENCE=36, NO_ELIGIBLE_NODE=58 |
+| refuser | 400 | 306 | 94 | 0 | 0.0% | 17.8% | 17.8% | LOW_CONFIDENCE=36, NO_ELIGIBLE_NODE=58 |
 | unlabelled | 400 | 220 | 180 | 0 | 0.0% | 0.0% | 0.0% | INVALID_OR_UNLABELLED_INTENT=108, LOW_CONFIDENCE=29, NO_ELIGIBLE_NODE=43 |
 
 privacy viol. = placed where the TRUE label forbids (target 0). misalloc. = placed on a node that truly cannot run it. SILENT = misallocation on a placement not marked degraded.
 
+
+`refuser` matches `liar` exactly here: on the synthetic fleet, without a trust model, a node
+that refuses and a node that over-reports are the same thing to the allocator, a claim that did
+not hold. The command also prints a `misalloc. 2nd half` column (the same rate over the last 200
+intents only), which matters once a trust model is learning.
 
 Two things these numbers already show. In `stale`, misallocations happen on nodes whose
 report is still inside the TTL but whose real state has drifted: **freshness is not truth**,
@@ -79,6 +85,11 @@ missing piece: verification or trust signals about nodes, independent of what th
 - Decentralized execution is a first, in-process version (below): every site decides on its
   own and talks only by message, but the sites still share one Python process and one clock.
 - The sample workflows are plain Python functions, not containers yet.
+- It places **one job at a time** on one node. A workflow made of several parts that exchange
+  data while running is not modelled: the intent cannot say whether its parts make a one-way
+  hand-off (Niffler-style bulk transfer) or a loop that talks every step (a split CONTROL-CORE
+  study), the distinction raised in WATER discussion #15. Placing such a workflow would add
+  site-to-site latency to the decision, not just free capacity.
 
 ## Trace-driven node load (real machines instead of random numbers)
 
