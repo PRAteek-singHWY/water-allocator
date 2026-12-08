@@ -27,7 +27,8 @@ Outcomes a node can return, and what each means for trust:
   The job is retried.
 
 Time is in ticks, delivered by ``Federation.step``, which plays the part of the clock and the
-wire and nothing else. Everything is deterministic for a given seed.
+wire and nothing else. Everything is deterministic for a given seed. The same ``Site`` also runs
+as its own operating-system process, talking real HTTP to the others (``water/peer.py``).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import random
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Protocol
 
 from water.decision import ReviewItem, allocate
 from water.failure import FailureDetector, make_detector
@@ -81,6 +82,13 @@ class Result:
 
 
 Message = Telemetry | Offer | Result
+
+
+class Transport(Protocol):
+    """How a site sends a message. ``Network`` below is the in-process, simulated one;
+    ``water.peer.HttpTransport`` sends over real HTTP to another process."""
+
+    def send(self, src: str, dst: str, msg: Message, now: int) -> None: ...
 
 
 @dataclass
@@ -214,7 +222,7 @@ class Site:
         name: str,
         nodes: list[Node],
         peers: list[str],
-        network: Network,
+        network: Transport,
         policy: Policy,
         *,
         tau: float = 0.6,

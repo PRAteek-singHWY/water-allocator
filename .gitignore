@@ -11,3 +11,6 @@ build/
 
 # Alibaba 2018 trace has no stated licence: regenerate locally, see fixtures/PROVENANCE.md
 fixtures/alibaba2018_*.csv
+# logs from python -m water.cluster --logs runs/...
+runs/
+cluster-run/
