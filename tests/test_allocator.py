@@ -192,6 +192,15 @@ def test_stale_scenario_declares_degradation() -> None:
     assert m.degraded > 0
 
 
+def test_silent_misallocation_counts_only_failures_nobody_flagged() -> None:
+    for scenario in ("baseline", "stale", "liar", "refuser", "unlabelled"):
+        m = run_scenario(scenario, seed=1, n_intents=200)
+        assert m.silent_misallocation <= m.misallocation
+    liar = run_scenario("liar", seed=1, n_intents=200)
+    assert liar.misallocation > 0
+    assert liar.silent_misallocation == liar.misallocation  # fresh lies are never flagged
+
+
 def test_harness_is_deterministic() -> None:
     a = run_scenario("liar", seed=7, n_intents=150)
     b = run_scenario("liar", seed=7, n_intents=150)

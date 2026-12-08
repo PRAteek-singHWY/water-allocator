@@ -204,9 +204,8 @@ percent): `cpu_rate` 0–0.2515, `canonical_memory_usage` 0–0.2258,
   (5 min), Google per task (5 min windows) — aggregate Google to machines first.
 * Only the Alibaba sample spans a full day; Azure covers 50 min and Google ~85 min.
 * Invalid-value sentinels: Alibaba `disk_io_percent` 101 (and -1 elsewhere).
-* `alibaba2018_normalised.csv` in this directory was **not** produced by this fetch (it
-  appeared during the session, apparently derived from the Alibaba sample by another
-  process) and is not covered by this provenance note.
+* Neither Alibaba file is committed to this repository, because that trace states no licence.
+  `alibaba2018_normalised.csv` is derived locally from the sample (see "Derived files" below).
 
 ## Derived files (generated in-repo, not downloaded)
 - `alibaba2018_normalised.csv`: produced by `water.traces.normalise_alibaba2018()` from

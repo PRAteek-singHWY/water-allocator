@@ -2,13 +2,57 @@
 
 [![ci](https://github.com/PRAteek-singHWY/water-allocator/actions/workflows/ci.yml/badge.svg)](https://github.com/PRAteek-singHWY/water-allocator/actions/workflows/ci.yml)
 
-A prototype allocation core for **WATER: Workflow Allocation Towards Edge Resources**
-(https://github.com/healthyinc/WATER), built to explore one question the design threads
-have not asked yet: **what should the allocator do when it cannot trust its own decision?**
+A prototype for **WATER: Workflow Allocation Towards Edge Resources**
+(https://github.com/healthyinc/WATER). Sites such as hospitals and a cloud region each decide
+for themselves where healthcare workflows should run, with no central coordinator. It is built
+around one question the design threads have not asked yet: **what should the allocator do when
+it cannot trust its own inputs?** A machine may report room it does not have, look healthy while
+refusing every job, or simply crash.
 
 Platform-agnostic by construction. A workflow is an *intent* (privacy, latency, compute,
 data size), never a specific tool. Nothing here knows what DICOM, Niffler, or
 CONTROL-CORE are.
+
+## In one minute
+
+```bash
+git clone https://github.com/PRAteek-singHWY/water-allocator && cd water-allocator
+pip install -e .            # Python 3.12+, no dependencies beyond the standard library
+python -m water.cluster     # 3 hospitals + a cloud as separate processes; one is killed mid-run
+```
+
+The last command prints what each site did, when each live site noticed the crash, and five
+checks (separate processes, privacy, nothing lost, crash detected, no false alarms). It exits
+with an error if any check fails. CI runs it on every push and keeps the logs.
+
+| question | result | reproduce |
+|---|---|---|
+| Can a site stop trusting a node that over-reports its capacity, without re-running jobs? | bad placements 10.8% -> 0.6% on Azure 2019 load and 15.4% -> 1.2% on Alibaba 2018 load (10 seeds each) | `python -m water.experiments trust --trace fixtures/azure2019_normalised.csv` |
+| How does that compare with Viseu's Proof of Trust? | Viseu cuts bad placements a little more, but on Alibaba load it shuts out about 0.5 honest nodes per run; the decayed rating shuts out none | same command |
+| Do sites notice a crashed peer with no coordinator? | every live site within 3 to 9 ticks, no false alarms, in 11 runs as separate processes | `python -m water.cluster` |
+| Does a strict-local job ever leave its hospital? | no, in any run of any command here | all of the above |
+
+## What is in this repository
+
+| file | what it does |
+|---|---|
+| `water/intents.py` | what a workflow needs (privacy, compute, latency, data size), never which tool it is |
+| `water/telemetry.py` | node reports with declared freshness: fresh, stale or expired |
+| `water/policy.py` | pluggable scoring policies |
+| `water/decision.py` | the allocator: hard filters, scoring, a confidence gate, then a placement or human review, with an audit record |
+| `water/trust.py` | earned trust from job outcomes: decayed Sonnek rating, Viseu's Proof of Trust, a hybrid |
+| `water/failure.py` | crash detectors: fixed timeout and phi accrual |
+| `water/traces.py` | real machine load from the Azure 2019 and Alibaba 2018 trace samples |
+| `water/workflows.py` | three small healthcare-shaped workflows that really run |
+| `water/simulate.py` | evaluation harness: one allocator, five scenarios (baseline, stale, liar, refuser, unlabelled) |
+| `water/experiments.py` | the many-seed experiments behind the tables below |
+| `water/federation.py` | three hospitals and a cloud, no coordinator, in one process with a simulated network |
+| `water/wire.py`, `water/peer.py`, `water/cluster.py` | the same sites as separate processes over HTTP, and the launcher with its checks |
+| `water/demo.py` | the one-process federation demo |
+| `tests/` | 77 tests; `fixtures/` trace samples and where they came from |
+
+The sections below go from one decision, to its evaluation, to trust, to many sites, to separate
+processes.
 
 ## What it does
 
@@ -328,9 +372,9 @@ What this shows, and what it does not:
 - **Little work crosses sites** (about 3 remote placements per run with trust). Local nodes win
   on latency, which is the right default for hospital data. A heavier workload (`--rate 1.0`)
   sends more across.
-- **Still one process.** Sites share a Python process and a clock, and the network is a queue.
-  The next step is to run each site as its own process speaking the same three messages over
-  HTTP, so a site can actually go down.
+- **One process here.** In this section the sites share a Python process and a clock, and the
+  network is a queue, which keeps experiments fast and repeatable. The next section runs each
+  site as its own process, speaking the same three messages over HTTP.
 - **The delays are in the range of real Alaska links.** The demo uses 3 ms inside a site, 40 ms
   between hospitals and 90 ms to the cloud. Public RIPE Atlas measurements from five probes in
   Anchorage, Palmer and Fairbanks (one-hour sample, 2026-12-08) show about 31-60 ms to a Seattle
@@ -487,6 +531,24 @@ allocator believed the report. It measures the *mechanism* (self-reported teleme
 catch a node that misreports), not a real-world rate. No real hospital or cloud telemetry
 was used. Re-run with `--seed` and `--n` to see the variance.
 
+## Where each source is used (and where it is not yet)
+
+| source | what it became here | where | checked by |
+|---|---|---|---|
+| Sonnek, Chandra, Weissman (2007) | the trust rating `(ok + 1) / (total + 2)`, with decay added | `trust.py` `TrustLedger` | `test_unknown_node_starts_neutral_and_failures_lower_it`, `python -m water.experiments trust` |
+| Viseu, Kathiravelu et al. (2022) | Proof of Trust re-implemented as a baseline; the hybrid borrows its sharp failure penalty | `trust.py` `ViseuPoT`, `HybridTrust` | `test_viseu_*`, `test_hybrid_*`, `python -m water.experiments trust` |
+| Anderson, BOINC (2020) | the reason for *not* re-running jobs elsewhere: a strict-local job cannot leave its site, so trust comes from outcomes | `trust.py` (design) | argument, not code |
+| FIRM, Kathiravelu, Grbac, Veiga (2016) | the idea that a shut-out service can be re-admitted: decay lets a node back in | `trust.py` (decay) | `test_hybrid_decay_lets_a_shut_out_node_back_in` |
+| Hayashibara et al. (2004); faultsim | phi accrual crash detection, with a fixed timeout as the baseline | `failure.py` | `test_phi_accrual_*`, `python -m water.experiments crash`, `python -m water.cluster` |
+| Diomede architecture notes | telemetry that expires (TTL), and the node that passes health checks but refuses work | `telemetry.py`, `simulate.py` `refuser` | `test_freshness_transitions_fresh_stale_expired`, `test_refuser_nodes_report_the_truth_but_still_fail` |
+| Arp et al. (2022) | the "silent misallocation" metric: a failure that passes as success | `simulate.py` | `test_silent_misallocation_counts_only_failures_nobody_flagged` |
+| Alibaba 2018 and Azure 2019 traces | real machine load behind node capacity | `traces.py`, `fixtures/` | `test_scenarios_run_on_trace_and_keep_privacy_invariant` |
+| RIPE Atlas measurements | a check that the demo's assumed delays (40 ms, 90 ms) are in the range of real Alaska links | README note | not in code yet; planned as link delays between containers |
+| Google cluster-data 2011 | a sample is kept, but per-task rows still need aggregating per machine | `fixtures/` | not used yet |
+| Conformal Risk Control; Kwon and Kim (2026) | not used yet: the next step for calibrating the confidence threshold | - | - |
+| Compute-continuum surveys; the edge privacy review | background for the problem, not code | - | - |
+| WATER discussions #2, #3, #7, #9, #10, #15 | scope: tool-agnostic, decentralized, allocation first, sample apps; #15 is the multi-part gap above | `intents.py`, `federation.py` | the tool names appear nowhere in `water/` |
+
 ## References
 
 Problem framing and lineage
@@ -555,7 +617,8 @@ ruff check . && mypy water tests
 ```
 
 The code itself uses the standard library only. Python 3.12+. CI runs the same checks, plus the
-demo and the simulator, on every push.
+demo, the simulator, both experiments and the separate-process crash run, on every push, and
+keeps that run's logs as an artifact.
 
 ## Licence
 
