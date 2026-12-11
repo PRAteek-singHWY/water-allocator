@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from water.demo import main, summarise
 from water.federation import (
     BUSY,
     FAILED,
     LIAR,
+    OK,
     REFUSED,
     STARTED,
     Job,
@@ -20,6 +23,7 @@ from water.federation import (
 )
 from water.intents import WorkflowIntent
 from water.policy import get_policy
+from water.trust import make_trust
 from water.workflows import CATALOG, cohort_stats, risk_scoring, scan_segmentation
 
 
@@ -116,3 +120,33 @@ def test_same_seed_same_result() -> None:
 def test_cli_runs(capsys: object) -> None:
     assert main(["--ticks", "10"]) == 0
     assert LIAR in capsys.readouterr().out  # type: ignore[attr-defined]
+
+
+def _waiting_on_attempt_2() -> tuple[Site, Job]:
+    """hospital-a gave up on attempt 1 of a job (no answer in time) and attempt 2 is out."""
+    a = Site("hospital-a", [], ["hospital-b"], Network(delay=0), get_policy("weighted"))
+    a.trust = make_trust("sonnek")
+    job = replace(_job("hospital-a", "risk-scoring", "edge-only"), attempts=2)
+    a.in_flight[job.job_id] = job
+    a.offered_at[job.job_id] = 5
+    return a, job
+
+
+def test_a_late_failure_is_not_taken_for_the_attempt_in_flight() -> None:
+    a, job = _waiting_on_attempt_2()
+    a.receive("hospital-b", Result(job.job_id, "b-edge-2", FAILED, attempt=1), now=9)
+    assert job.job_id in a.in_flight and a.offered_at[job.job_id] == 5  # attempt 2 still out
+    assert a.stats.failed == 0 and a.stats.late_answers == 1
+    assert a.trust is not None and a.trust.rating("b-edge-2", 9.0) < 0.5  # still evidence
+    a.receive("hospital-b", Result(job.job_id, "b-edge-1", OK, {"n": 1}, attempt=2), now=10)
+    assert a.stats.completed == 1 and job.job_id not in a.in_flight
+
+
+def test_a_late_success_finishes_the_job_and_the_retry_is_not_counted_again() -> None:
+    a, job = _waiting_on_attempt_2()
+    a.receive("hospital-b", Result(job.job_id, "b-edge-2", OK, {"n": 1}, attempt=1), now=9)
+    assert a.stats.completed == 1 and job.job_id not in a.in_flight
+    assert job.job_id not in a.offered_at  # attempt 2 will not be retried again
+    a.receive("hospital-b", Result(job.job_id, "b-edge-1", OK, {"n": 1}, attempt=2), now=11)
+    assert a.stats.completed == 1 and a.stats.late_answers == 2
+    assert any("late answer" in e and "finishes the job" in e for e in a.events)

@@ -44,3 +44,27 @@ jobs:
         with:
           name: cluster-run-py${{ matrix.python-version }}
           path: cluster-run/
+
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the launcher
+        run: pip install -e .
+      - name: Load the kernel's network emulator (tc netem) that the containers use
+        run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+      - name: Four sites as containers with real link delays, one killed mid-run
+        run: python -m water.cluster --docker --logs container-run
+      - name: Keep each container's log as proof of the run
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-run
+          path: container-run/

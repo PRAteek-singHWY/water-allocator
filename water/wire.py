@@ -20,7 +20,7 @@ from water.intents import WorkflowIntent
 from water.telemetry import NodeReport
 from water.workflows import CATALOG
 
-WIRE_VERSION = 1
+WIRE_VERSION = 2  # 2: a Result names the attempt it answers
 
 
 class WireError(ValueError):
@@ -80,6 +80,7 @@ def encode(msg: Message) -> dict[str, Any]:
         "outcome": msg.outcome,
         "output": msg.output,
         "reason": msg.reason,
+        "attempt": msg.attempt,
     }
 
 
@@ -195,7 +196,12 @@ def decode(raw: Any) -> Message:
         reason = d.get("reason", "")
         if not isinstance(reason, str):
             raise WireError("reason: expected a string")
-        return Result(_str(d, "job_id"), _str(d, "node_id"), _str(d, "outcome"), output, reason)
+        attempt = d.get("attempt")
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+            raise WireError("attempt: expected a whole number >= 0")
+        return Result(
+            _str(d, "job_id"), _str(d, "node_id"), _str(d, "outcome"), output, reason, attempt
+        )
     raise WireError(f"unknown message kind {kind!r}")
 
 

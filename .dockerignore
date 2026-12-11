@@ -1,0 +1,7 @@
+# Only pyproject.toml, README.md, LICENSE and water/ go into the image.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!water/
+water/__pycache__/

@@ -19,6 +19,7 @@ HTTP endpoints of a site:
   GET  /status     what this site knows and has done so far (JSON)
   POST /messages   a list of envelopes from a peer (the federation protocol)
   POST /submit     {"workflow": "...", "privacy": "..." | null}: an operator submits a job
+  GET  /docs       interactive API documentation (FastAPI server only)
 
 There is no authentication yet: the sender's name in an envelope is believed if it is a known
 peer. Signing envelopes (or mutual TLS) is the obvious next step before this leaves a test bed.
@@ -33,24 +34,33 @@ Or start all four at once with ``python -m water.cluster``.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
+import os
+import platform
 import queue
 import random
 import signal
+import socket
+import statistics
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
-from typing import Any
+from typing import Any, Protocol
 
 from water.failure import DETECTORS, make_detector
 from water.federation import (
     HOSPITALS,
+    STARTED,
     Job,
     Message,
     Offer,
@@ -72,8 +82,9 @@ class HttpTransport:
 
     ``send`` never blocks the site: it queues the envelope. Each peer's thread posts whatever
     has queued up as one JSON list, in order. If the peer cannot be reached (refused, timed
-    out, error status) the batch is dropped and counted as lost, exactly like a message to a
-    crashed site in the simulator. The site's own offer timeout then retries the job.
+    out, error status, a reply cut short) the batch is dropped and counted as lost, exactly like
+    a message to a crashed site in the simulator. The site's own offer timeout then retries the
+    job. A sender thread never stops on an error: one bad reply must not cut a link for good.
     """
 
     def __init__(self, me: str, peers: dict[str, str], *, timeout_s: float = 0.5) -> None:
@@ -127,7 +138,9 @@ class HttpTransport:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                     resp.read()
-            except (urllib.error.URLError, OSError, TimeoutError):
+            except (OSError, http.client.HTTPException, ValueError):
+                # refused, timed out, an error status (URLError and TimeoutError are OSErrors),
+                # or a reply cut short or malformed (HTTPException): drop the batch, keep going
                 with self._lock:
                     for env in batch:
                         kind = str(env["msg"]["kind"])
@@ -138,6 +151,7 @@ class HttpTransport:
             return {
                 "sent": dict(sorted(self.sent.items())),
                 "lost": dict(sorted(self.lost.items())),
+                "queued": sum(q.qsize() for q in self._queues.values()),
                 "data_mb_sent_between_sites": {
                     k: round(v) for k, v in sorted(self.data_mb_moved.items())
                 },
@@ -168,6 +182,12 @@ class PeerConfig:
     start: int = 10
     stop_after: int | None = None  # exit on our own at this tick (no orphans if a launcher dies)
     echo: bool = True  # print the event log (JSON lines) to stdout
+    server: str = "auto"  # fastapi | stdlib | auto (fastapi when installed)
+    log: str = "json"  # json: one JSON object per line; text: one readable line per event
+    probe_every_s: float = 1.0  # how often to measure the round trip to each peer
+    # the longest a message may take one way, HTTP batching included; an offer gets one hop
+    # there and one back on top of the job's own duration before it is retried elsewhere
+    hop_s: float = 0.3
 
 
 @dataclass
@@ -178,75 +198,212 @@ class _Inbox:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-def _handler(
-    name: str,
-    peers: frozenset[str],
-    inbox: _Inbox,
-    status: Callable[[], dict[str, Any]],
-    new_job: Callable[[dict[str, Any]], Job],
-) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "water-peer/0.1"
+class SiteEndpoints:
+    """What every HTTP front end of a site does, whatever the web framework.
 
-        def log_message(self, format: str, *args: Any) -> None:
-            pass  # the site's own event log is the record; per-request lines are noise
+    Both servers (``StdlibFrontend`` here, ``water.api.FastAPIFrontend``) only parse the request
+    and call these methods, so they behave the same: same checks, same codes, same bodies.
+    """
 
-        def _json(self, code: int, body: Any) -> None:
-            data = json.dumps(body).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+    def __init__(
+        self,
+        name: str,
+        peers: frozenset[str],
+        inbox: _Inbox,
+        status: Callable[[], dict[str, Any]],
+        new_job: Callable[[dict[str, Any]], Job],
+    ) -> None:
+        self.name = name
+        self.peers = peers
+        self.inbox = inbox
+        self._status = status
+        self._new_job = new_job
 
-        def _body(self) -> Any:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
-                raise WireError("missing or oversized body")
-            return json.loads(self.rfile.read(length))
+    def health(self) -> tuple[int, dict[str, Any]]:
+        return 200, {"site": self.name, "ok": True}
 
-        def do_GET(self) -> None:
-            if self.path == "/health":
-                self._json(200, {"site": name, "ok": True})
-            elif self.path == "/status":
-                self._json(200, status())
-            else:
-                self._json(404, {"error": "not found"})
+    def status(self) -> tuple[int, dict[str, Any]]:
+        return 200, self._status()
 
-        def do_POST(self) -> None:
+    def messages(self, body: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(body, list):
+            return 400, {"error": "expected a list of envelopes"}
+        ok, errors = 0, []
+        for raw in body:
             try:
-                body = self._body()
-            except (WireError, ValueError) as e:
-                self._json(400, {"error": str(e)})
-                return
-            if self.path == "/messages":
-                if not isinstance(body, list):
-                    self._json(400, {"error": "expected a list of envelopes"})
-                    return
-                ok, bad, errors = 0, 0, []
-                for raw in body:
-                    try:
-                        inbox.q.put(open_envelope(raw, name, peers))
-                        ok += 1
-                    except WireError as e:
-                        bad += 1
-                        errors.append(str(e))
-                with inbox.lock:
-                    inbox.accepted += ok
-                    inbox.rejected += bad
-                self._json(202 if not bad else 400, {"accepted": ok, "rejected": errors})
-            elif self.path == "/submit":
-                try:
-                    job = new_job(body)
-                except (WireError, ValueError) as e:
-                    self._json(400, {"error": str(e)})
-                    return
-                inbox.q.put(job)
-                self._json(202, {"job_id": job.job_id})
-            else:
-                self._json(404, {"error": "not found"})
+                self.inbox.q.put(open_envelope(raw, self.name, self.peers))
+                ok += 1
+            except WireError as e:
+                errors.append(str(e))
+        with self.inbox.lock:
+            self.inbox.accepted += ok
+            self.inbox.rejected += len(errors)
+        return (202 if not errors else 400), {"accepted": ok, "rejected": errors}
 
-    return Handler
+    def submit(self, body: Any) -> tuple[int, dict[str, Any]]:
+        try:
+            job = self._new_job(body)
+        except (WireError, ValueError) as e:
+            return 400, {"error": str(e)}
+        self.inbox.q.put(job)
+        return 202, {"job_id": job.job_id}
+
+
+class StdlibFrontend:
+    """The site's HTTP API on Python's own ``http.server``: no dependencies, used for tests."""
+
+    kind = "stdlib"
+
+    def __init__(self, ep: SiteEndpoints, host: str, port: int) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "water-peer/0.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass  # the site's own event log is the record; per-request lines are noise
+
+            def _json(self, result: tuple[int, Any]) -> None:
+                code, body = result
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    self._json(ep.health())
+                elif self.path == "/status":
+                    self._json(ep.status())
+                else:
+                    self._json((404, {"error": "not found"}))
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > MAX_BODY:
+                    self._json((400, {"error": "missing or oversized body"}))
+                    return
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except ValueError as e:
+                    self._json((400, {"error": f"not JSON: {e}"}))
+                    return
+                if self.path == "/messages":
+                    self._json(ep.messages(body))
+                elif self.path == "/submit":
+                    self._json(ep.submit(body))
+                else:
+                    self._json((404, {"error": "not found"}))
+
+        self._server = ThreadingHTTPServer((host, port), Handler)
+        self._server.daemon_threads = True
+        self.port: int = self._server.server_port
+        self._thread = threading.Thread(target=self._server.serve_forever, name="http", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._thread.is_alive():  # shutdown() waits for serve_forever, so only if it runs
+            self._server.shutdown()
+        self._server.server_close()
+
+
+class Frontend(Protocol):
+    kind: str
+    port: int
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+SERVERS = ("auto", "fastapi", "stdlib")
+
+
+def fastapi_available() -> bool:
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def make_frontend(kind: str, ep: SiteEndpoints, host: str, port: int) -> Frontend:
+    """``fastapi`` (the API Healthy lists for WATER), ``stdlib`` (no dependencies), or ``auto``:
+    FastAPI when it is installed (``pip install -e ".[api]"``), otherwise the standard library."""
+    if kind == "auto":
+        kind = "fastapi" if fastapi_available() else "stdlib"
+    if kind == "fastapi":
+        from water.api import FastAPIFrontend
+
+        return FastAPIFrontend(ep, host, port)
+    if kind == "stdlib":
+        return StdlibFrontend(ep, host, port)
+    raise ValueError(f"unknown server {kind!r}; choose from {SERVERS}")
+
+
+class LinkProbe:
+    """Measures the real network round trip to each peer: the time a TCP connection takes to
+    open (one SYN and its SYN-ACK), about once a second, with the address resolved beforehand so
+    name lookup is not counted. On one machine this is a fraction of a millisecond; between
+    containers with delays applied (``water/links.py``) it shows those delays are real."""
+
+    def __init__(
+        self, peers: dict[str, str], *, every_s: float = 1.0, timeout_s: float = 1.0, keep: int = 20
+    ) -> None:
+        self.targets: dict[str, tuple[str, int]] = {}
+        for name, url in peers.items():
+            parts = urllib.parse.urlsplit(url)
+            self.targets[name] = (parts.hostname or "", parts.port or 80)
+        self.every_s = every_s
+        self.timeout_s = timeout_s
+        self._samples: dict[str, deque[float]] = {p: deque(maxlen=keep) for p in peers}
+        self._errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="rtt-probe", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def measure(self, peer: str) -> float:
+        host, port = self.targets[peer]
+        family, kind, proto, _, addr = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, kind, proto) as sock:
+            sock.settimeout(self.timeout_s)
+            t0 = time.perf_counter()
+            sock.connect(addr)
+            return (time.perf_counter() - t0) * 1000.0
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.every_s):
+            for peer in self.targets:
+                try:
+                    ms = self.measure(peer)
+                except OSError as e:
+                    with self._lock:
+                        self._errors[peer] = type(e).__name__
+                    continue
+                with self._lock:
+                    self._samples[peer].append(ms)
+                    self._errors.pop(peer, None)
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                peer: {
+                    "median_ms": round(statistics.median(s), 2) if s else None,
+                    "samples": len(s),
+                    "last_error": self._errors.get(peer),
+                }
+                for peer, s in sorted(self._samples.items())
+            }
 
 
 class PeerProcess:
@@ -267,7 +424,7 @@ class PeerProcess:
             tau=cfg.tau,
             trust=make_trust(cfg.trust_model, half_life_s=cfg.half_life),
             detector=make_detector(cfg.detector),
-            offer_timeout=longest + 4,  # longest job + a 1-tick hop each way + margin
+            offer_timeout=self.offer_timeout(longest, cfg),
         )
         self.schedule: dict[int, list[Job]] = {}
         if cfg.seed is not None and cfg.name in HOSPITALS:
@@ -281,11 +438,21 @@ class PeerProcess:
         self._snap_lock = threading.Lock()
         self._stop = threading.Event()
         self.now = self.tick_of(time.time())
-        handler = _handler(
+        self.endpoints = SiteEndpoints(
             cfg.name, frozenset(cfg.peers), self.inbox, self.status, self._operator_job
         )
-        self.server = ThreadingHTTPServer((cfg.host, cfg.port), handler)
-        self.server.daemon_threads = True
+        self.frontend = make_frontend(cfg.server, self.endpoints, cfg.host, cfg.port)
+        self.port = self.frontend.port
+        self.probe = LinkProbe(cfg.peers, every_s=cfg.probe_every_s)
+        self.links = json.loads(os.environ.get("WATER_LINKS_APPLIED", "null"))
+
+    @staticmethod
+    def offer_timeout(longest: int, cfg: PeerConfig) -> int:
+        """Ticks before an unanswered offer is retried: the longest job, one hop each way and
+        a 2-tick margin. Too short, and a slow peer is taken for a dead one: the job is retried
+        while the first attempt still runs, and may run twice (``late_answers`` counts it)."""
+        hop = max(1, math.ceil(cfg.hop_s / cfg.tick_s - 1e-9))
+        return longest + 2 * hop + 2
 
     def tick_of(self, wall: float) -> int:
         return int((wall - self.cfg.epoch) // self.cfg.tick_s)
@@ -313,6 +480,7 @@ class PeerProcess:
 
     def _one_tick(self, t: int) -> None:
         self.now = t
+        before = len(self.site.events)  # events from messages received count too, not only ticks
         while True:
             try:
                 item = self.inbox.q.get_nowait()
@@ -325,7 +493,6 @@ class PeerProcess:
                 self.site.receive(src, msg, t)
         for job in self.schedule.pop(t, []):
             self.site.submit(job)
-        before = len(self.site.events)
         self.site.tick(t)
         for e in self.site.events[before:]:
             self._emit({"site": self.cfg.name, "tick": t, "event": e})
@@ -334,18 +501,20 @@ class PeerProcess:
             self._snapshot = snap
 
     def run(self) -> None:
-        server = threading.Thread(target=self.server.serve_forever, name="http", daemon=True)
-        server.start()
+        self.frontend.start()
+        self.probe.start()
         self._emit(
             {
                 "site": self.cfg.name,
-                "listening": f"http://{self.cfg.host}:{self.server.server_port}",
+                "listening": f"http://{self.cfg.host}:{self.port}",
+                "server": self.frontend.kind,
                 "peers": self.cfg.peers,
                 "tick_s": self.cfg.tick_s,
                 "jobs_scheduled": self.scheduled,
             }
         )
-        last = self.tick_of(time.time())
+        self._stop.wait(max(0.0, self.cfg.epoch - time.time()))  # the agreed start, not before
+        last = max(0, self.tick_of(time.time()))
         self._one_tick(last)
         try:
             while not self._stop.is_set():
@@ -358,15 +527,27 @@ class PeerProcess:
                 next_wall = self.cfg.epoch + (last + 1) * self.cfg.tick_s
                 self._stop.wait(max(0.0, next_wall - time.time()))
         finally:
-            self.server.shutdown()
-            self.server.server_close()
+            self.probe.stop()
+            self.frontend.stop()
             self.transport.close()
 
     def stop(self, *_: Any) -> None:
         self._stop.set()
 
     def _emit(self, record: dict[str, Any]) -> None:
-        if self.cfg.echo:
+        if not self.cfg.echo:
+            return
+        if self.cfg.log == "json":
+            print(json.dumps(record), flush=True)
+        elif "event" in record:
+            print(record["event"], flush=True)  # each event already starts with its tick
+        elif "listening" in record:
+            print(
+                f"{record['site']} listening on {record['listening']} ({record['server']}), "
+                f"{record['jobs_scheduled']} jobs to submit, peers: {', '.join(record['peers'])}",
+                flush=True,
+            )
+        else:
             print(json.dumps(record), flush=True)
 
     # ---- what /status shows -------------------------------------------------------------
@@ -398,10 +579,13 @@ class PeerProcess:
                 "refused_offers": st.refused_offers,
                 "timed_out": st.timed_out,
                 "offers_to_suspected": st.offers_to_suspected,
+                "late_answers": st.late_answers,
                 "review": sum(st.review.values()),
                 "review_reasons": dict(sorted(st.review.items())),
             },
             "unfinished": len(s.in_flight) + len(s.queue),
+            "offer_timeout_ticks": s.offer_timeout,
+            "started_here": [r.job_id for r in s.runs if r.admission == STARTED],
             "hosted_for_peers_by_privacy": dict(sorted(hosted.items())),
             "sent_to": dict(sorted(s.sent_to.items())),
             "trust": ({n: round(s.trust.rating(n, float(t)), 3) for n in known} if s.trust else {}),
@@ -412,6 +596,16 @@ class PeerProcess:
             "inbox": inbox,
             "outputs": len(s.outputs),
             "events": s.events[-30:],
+            "runtime": {
+                "pid": os.getpid(),
+                "hostname": socket.gethostname(),
+                "server": self.frontend.kind,
+                "python": platform.python_version(),
+                "uid": os.getuid(),
+                "capabilities": _effective_capabilities(),
+            },
+            "measured_rtt_ms": self.probe.summary(),
+            "link_delays": self.links,
         }
 
     def status(self) -> dict[str, Any]:
@@ -426,7 +620,19 @@ def _parse_peer(text: str) -> tuple[str, str]:
     return name, url
 
 
-def main(argv: list[str] | None = None) -> int:
+def _effective_capabilities() -> str | None:
+    """The process's effective Linux capabilities as a hex mask (``0`` = none); None elsewhere."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    return line.split()[1].lstrip("0") or "0"
+    except OSError:
+        pass
+    return None
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Run one WATER site as its own process")
     ap.add_argument("--name", required=True, choices=sorted(demo_nodes()))
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on")
@@ -441,6 +647,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rate", type=float, default=0.8)
     ap.add_argument("--start", type=int, default=10, help="tick the workload starts at")
     ap.add_argument("--stop-after", type=int, default=None, help="exit at this tick")
+    ap.add_argument("--server", default="auto", choices=SERVERS, help="HTTP server to use")
+    ap.add_argument("--log", default="json", choices=("json", "text"), help="event log format")
+    ap.add_argument(
+        "--hop", type=float, default=0.3, help="longest one-way message time (s), for timeouts"
+    )
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
     a = ap.parse_args(argv)
     peers = dict(a.peer)
     if a.name in peers:
@@ -459,6 +675,9 @@ def main(argv: list[str] | None = None) -> int:
         rate=a.rate,
         start=a.start,
         stop_after=a.stop_after,
+        server=a.server,
+        log=a.log,
+        hop_s=a.hop,
     )
     proc = PeerProcess(cfg)
 
@@ -468,7 +687,17 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _graceful)
     signal.signal(signal.SIGINT, _graceful)
     proc.run()
-    print(json.dumps({"site": a.name, "final_status": proc.status()}), flush=True)
+    final = proc.status()
+    if a.log == "json":
+        print(json.dumps({"site": a.name, "final_status": final}), flush=True)
+    else:
+        st = final.get("stats", {})
+        print(
+            f"{a.name} stopped at tick {final.get('tick')}: submitted {st.get('submitted')}, "
+            f"done {st.get('completed')}, review {st.get('review')}, hosted for peers "
+            f"{st.get('hosted_for_peers')}; suspects {sorted(final.get('suspected', {})) or 'nobody'}",
+            flush=True,
+        )
     return 0
 
 

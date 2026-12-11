@@ -79,6 +79,7 @@ class Result:
     outcome: str
     output: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    attempt: int = 0  # which attempt of the job this answers (a job keeps its id across retries)
 
 
 Message = Telemetry | Offer | Result
@@ -211,6 +212,7 @@ class SiteStats:
     refused_offers: int = 0
     timed_out: int = 0  # remote offers that never got an answer (the owner may have crashed)
     offers_to_suspected: int = 0  # never happens with a detector: suspected sites are excluded
+    late_answers: int = 0  # answers to an attempt we had already given up on (slow, not dead)
     review: dict[str, int] = field(default_factory=dict)
 
 
@@ -331,7 +333,11 @@ class Site:
             node.running = [r for r in node.running if r.ends_at > now]
             for r in done:
                 output = CATALOG[r.job.workflow].run(r.job.seed)
-                self._reply(r.job, Result(r.job.job_id, node.node_id, OK, output), now)
+                self._reply(
+                    r.job,
+                    Result(r.job.job_id, node.node_id, OK, output, attempt=r.job.attempts),
+                    now,
+                )
 
     def _execute(self, job: Job, node_id: str, now: int) -> None:
         node = self.nodes[node_id]
@@ -343,7 +349,7 @@ class Site:
             if job.origin != self.name:
                 self.stats.hosted_for_peers += 1
             return
-        self._reply(job, Result(job.job_id, node_id, admission), now)
+        self._reply(job, Result(job.job_id, node_id, admission, attempt=job.attempts), now)
 
     def _host(self, src: str, offer: Offer, now: int) -> None:
         """A peer asks to run a job on one of our nodes. We own the node, so we check first."""
@@ -364,7 +370,10 @@ class Site:
             self.stats.refused_offers += 1
             self.events.append(f"t={now} {self.name} refused {job.job_id} from {src}: {problem}")
             self.network.send(
-                self.name, src, Result(job.job_id, offer.node_id, REFUSED, reason=problem), now
+                self.name,
+                src,
+                Result(job.job_id, offer.node_id, REFUSED, reason=problem, attempt=job.attempts),
+                now,
             )
             return
         self._execute(job, offer.node_id, now)
@@ -424,32 +433,60 @@ class Site:
         return r.site
 
     def _on_result(self, result: Result, now: int) -> None:
-        job = self.in_flight.pop(result.job_id, None)
+        job = self.in_flight.get(result.job_id)
+        if job is None or result.attempt != job.attempts:
+            self._on_late_result(result, job, now)
+            return
+        del self.in_flight[result.job_id]
         self.offered_at.pop(result.job_id, None)
-        if job is None:
-            return  # an answer that arrived after we had already given up and retried
         if result.outcome == OK:
             self.stats.completed += 1
             self.outputs[job.job_id] = result.output
-            if self.trust:
-                self.trust.observe(result.node_id, True, float(now))
+            self._observe(result.node_id, True, now)
             return
         if result.outcome == FAILED:
             self.stats.failed += 1
-            if self.trust:
-                before = self.trust.rating(result.node_id, float(now))
-                self.trust.observe(result.node_id, False, float(now))
-                after = self.trust.rating(result.node_id, float(now))
-                if before >= self.trust.floor > after:
-                    self.events.append(
-                        f"t={now} {self.name} stops sending work to {result.node_id} "
-                        f"(trust {after:.2f} < floor {self.trust.floor})"
-                    )
+            self._observe(result.node_id, False, now)
         elif result.outcome == BUSY:
             self.stats.busy += 1
         else:
             self.stats.refused_by_peer += 1
         self._retry(job, now)
+
+    def _on_late_result(self, result: Result, job: Job | None, now: int) -> None:
+        """An answer to an attempt we had already given up on: the peer was slow, not dead.
+
+        It must not be read as the answer to the attempt now in flight (same job id, another
+        node). What it says about its own node is still true, so a node that really ran the job
+        still earns or loses trust. A late success finishes the job if it is still in flight
+        (first success wins); a job that has since finished elsewhere ran twice."""
+        self.stats.late_answers += 1
+        if result.outcome in (OK, FAILED):
+            self._observe(result.node_id, result.outcome == OK, now)
+        finished = result.outcome == OK and job is not None
+        self.events.append(
+            f"t={now} {self.name} got a late answer for {result.job_id} from {result.node_id} "
+            f"(attempt {result.attempt}, {result.outcome})"
+            + ("; it finishes the job" if finished else "")
+        )
+        if finished:
+            assert job is not None
+            del self.in_flight[result.job_id]
+            self.offered_at.pop(result.job_id, None)
+            self.stats.completed += 1
+            self.outputs[job.job_id] = result.output
+
+    def _observe(self, node_id: str, ok: bool, now: int) -> None:
+        if not self.trust:
+            return
+        before = self.trust.rating(node_id, float(now))
+        self.trust.observe(node_id, ok, float(now))
+        after = self.trust.rating(node_id, float(now))
+        if not ok and before >= self.trust.floor > after:
+            self.events.append(
+                f"t={now} {self.name} stops sending work to {node_id} "
+                f"(trust {after:.2f} < floor {self.trust.floor})"
+            )
 
     def _retry(self, job: Job, now: int) -> None:
         if job.attempts >= self.max_attempts:
@@ -502,6 +539,12 @@ def _rtt(home: str) -> dict[str, float]:
     if home == CLOUD:
         return {s: 90.0 for s in peers}
     return {s: (3.0 if s == home else 40.0 if s != CLOUD else 90.0) for s in peers}
+
+
+def link_rtt_ms(a: str, b: str) -> float:
+    """The demo's round trip between two sites, as their nodes report it (and as
+    ``water/links.py`` applies it between containers)."""
+    return _rtt(a)[b]
 
 
 def demo_nodes() -> dict[str, list[Node]]:

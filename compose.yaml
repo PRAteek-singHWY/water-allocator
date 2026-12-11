@@ -1,0 +1,105 @@
+# The demo federation: three hospital sites and one cloud region, one container each.
+#
+#   docker compose up --build        # start; each site prints its events (Ctrl-C to stop)
+#   docker compose kill -s KILL hospital-a          # in another terminal: pull the plug
+#   curl -s 127.0.0.1:8102/status    # what hospital-b knows; FastAPI docs at /docs
+#   docker compose down -v           # clean up
+#
+# python -m water.cluster --docker runs the same file, kills a site, and checks the result.
+#
+# Each container delays its packets to each peer (water/links.py), so a round trip takes 40 ms
+# between hospitals and 90 ms to the cloud. No site is in charge: the "clock" service only
+# writes the agreed start time and exits. Ports are published on 127.0.0.1 only.
+
+x-site: &site
+  build: .
+  image: water-site:dev
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [NET_ADMIN, SETUID, SETGID]  # NET_ADMIN for the delays; all given up before the site starts
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    clock:
+      condition: service_completed_successfully
+  volumes:
+    - clock:/run/water:ro
+  environment:
+    WATER_TICK: ${WATER_TICK:-0.1}
+    WATER_SEED: ${WATER_SEED:-1}
+    WATER_TICKS: ${WATER_TICKS:-60}
+    WATER_RATE: ${WATER_RATE:-0.8}
+    WATER_START: ${WATER_START:-10}
+    WATER_STOP_AFTER: ${WATER_STOP_AFTER:-}
+    WATER_TRUST_MODEL: ${WATER_TRUST_MODEL:-sonnek}
+    WATER_DETECTOR: ${WATER_DETECTOR:-phi}
+    WATER_SERVER: ${WATER_SERVER:-fastapi}
+    WATER_LOG: ${WATER_LOG:-text}
+    WATER_HOP: ${WATER_HOP:-0.3}
+
+services:
+  clock:
+    build: .
+    image: water-site:dev
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["clock", "--out", "/run/water/epoch"]
+    environment:
+      WATER_EPOCH: ${WATER_EPOCH:-}
+    volumes:
+      - clock:/run/water
+    network_mode: none
+
+  hospital-a:
+    <<: *site
+    command: ["site", "--links", "${WATER_LINKS:-demo}", "--", "--name", "hospital-a",
+      "--host", "0.0.0.0", "--port", "8000",
+      "--peer", "hospital-b=http://${WATER_NET:-10.77.0}.12:8000",
+      "--peer", "clinic-c=http://${WATER_NET:-10.77.0}.13:8000",
+      "--peer", "cloud=http://${WATER_NET:-10.77.0}.20:8000"]
+    networks:
+      federation: {ipv4_address: "${WATER_NET:-10.77.0}.11"}
+    ports: ["127.0.0.1:${WATER_PORT_HOSPITAL_A:-8101}:8000"]
+
+  hospital-b:
+    <<: *site
+    command: ["site", "--links", "${WATER_LINKS:-demo}", "--", "--name", "hospital-b",
+      "--host", "0.0.0.0", "--port", "8000",
+      "--peer", "hospital-a=http://${WATER_NET:-10.77.0}.11:8000",
+      "--peer", "clinic-c=http://${WATER_NET:-10.77.0}.13:8000",
+      "--peer", "cloud=http://${WATER_NET:-10.77.0}.20:8000"]
+    networks:
+      federation: {ipv4_address: "${WATER_NET:-10.77.0}.12"}
+    ports: ["127.0.0.1:${WATER_PORT_HOSPITAL_B:-8102}:8000"]
+
+  clinic-c:
+    <<: *site
+    command: ["site", "--links", "${WATER_LINKS:-demo}", "--", "--name", "clinic-c",
+      "--host", "0.0.0.0", "--port", "8000",
+      "--peer", "hospital-a=http://${WATER_NET:-10.77.0}.11:8000",
+      "--peer", "hospital-b=http://${WATER_NET:-10.77.0}.12:8000",
+      "--peer", "cloud=http://${WATER_NET:-10.77.0}.20:8000"]
+    networks:
+      federation: {ipv4_address: "${WATER_NET:-10.77.0}.13"}
+    ports: ["127.0.0.1:${WATER_PORT_CLINIC_C:-8103}:8000"]
+
+  cloud:
+    <<: *site
+    command: ["site", "--links", "${WATER_LINKS:-demo}", "--", "--name", "cloud",
+      "--host", "0.0.0.0", "--port", "8000",
+      "--peer", "hospital-a=http://${WATER_NET:-10.77.0}.11:8000",
+      "--peer", "hospital-b=http://${WATER_NET:-10.77.0}.12:8000",
+      "--peer", "clinic-c=http://${WATER_NET:-10.77.0}.13:8000"]
+    networks:
+      federation: {ipv4_address: "${WATER_NET:-10.77.0}.20"}
+    ports: ["127.0.0.1:${WATER_PORT_CLOUD:-8104}:8000"]
+
+networks:
+  federation:
+    ipam:
+      config:
+        - subnet: "${WATER_NET:-10.77.0}.0/24"
+
+volumes:
+  clock:
