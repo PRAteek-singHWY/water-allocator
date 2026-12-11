@@ -113,6 +113,9 @@ class FastAPIFrontend:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, port))
+        # Listen now, as the standard-library server does when it is created: a client that
+        # connects before uvicorn has started then waits in the backlog instead of being refused.
+        self._sock.listen(128)
         self.port: int = self._sock.getsockname()[1]
         config = uvicorn.Config(create_app(ep), log_level="warning", access_log=False)
         self._server = uvicorn.Server(config)
