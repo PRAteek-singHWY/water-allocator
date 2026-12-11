@@ -19,17 +19,23 @@ CONTROL-CORE are.
 git clone https://github.com/PRAteek-singHWY/water-allocator && cd water-allocator
 pip install -e .            # Python 3.12+, no dependencies beyond the standard library
 python -m water.cluster     # 3 hospitals + a cloud as separate processes; one is killed mid-run
+python -m water.cluster --docker   # the same, one container per site, with real link delays
 ```
 
-The last command prints what each site did, when each live site noticed the crash, and five
-checks (separate processes, privacy, nothing lost, crash detected, no false alarms). It exits
-with an error if any check fails. CI runs it on every push and keeps the logs.
+The second command prints what each site did, when each live site noticed the crash, and seven
+checks (separate processes, privacy, nothing lost, crash detected, no false alarms, no job ran
+twice, no errors logged). It exits with an error if any check fails. The third does the same with
+Docker, each site in its own container with 40-90 ms round trips between them, and adds a check
+that those delays were really there. CI runs both on every push and keeps the logs.
+`docker compose up --build` starts the container federation by hand, to watch it and pull the
+plug yourself.
 
 | question | result | reproduce |
 |---|---|---|
 | Can a site stop trusting a node that over-reports its capacity, without re-running jobs? | bad placements 10.8% -> 0.6% on Azure 2019 load and 15.4% -> 1.2% on Alibaba 2018 load (10 seeds each) | `python -m water.experiments trust --trace fixtures/azure2019_normalised.csv` |
-| How does that compare with Viseu's Proof of Trust? | Viseu cuts bad placements a little more, but on Alibaba load it shuts out about 0.5 honest nodes per run; the decayed rating shuts out none | same command |
-| Do sites notice a crashed peer with no coordinator? | every live site within 3 to 9 ticks, no false alarms, in 11 runs as separate processes | `python -m water.cluster` |
+| How does that compare with Viseu's Proof of Trust? | On Azure load both cut bad placements below 1% (Viseu 0.4%, decayed rating 0.6%) and neither shuts out an honest node. On the burstier Alibaba load Viseu reaches 1.0% (decayed 1.2%) but shuts out about 0.5 honest nodes per run (0.7 with no liars); the decayed rating shuts out none | same command for Azure; the Alibaba sample is not committed (no licence), see `fixtures/PROVENANCE.md` to fetch it |
+| Do sites notice a crashed peer with no coordinator? | every live site within 3 to 9 ticks, no false alarms, in 11 runs as separate processes; 7 to 8 ticks in containers with 40-90 ms links | `python -m water.cluster`, `python -m water.cluster --docker` |
+| Is a slow peer ever taken for a dead one? | it was: with real delay, one job per run ran twice; fixed, and now checked on every run | `python -m water.cluster --docker` |
 | Does a strict-local job ever leave its hospital? | no, in any run of any command here | all of the above |
 
 ## What is in this repository
@@ -48,11 +54,13 @@ with an error if any check fails. CI runs it on every push and keeps the logs.
 | `water/experiments.py` | the many-seed experiments behind the tables below |
 | `water/federation.py` | three hospitals and a cloud, no coordinator, in one process with a simulated network |
 | `water/wire.py`, `water/peer.py`, `water/cluster.py` | the same sites as separate processes over HTTP, and the launcher with its checks |
+| `water/api.py` | the site's HTTP API on FastAPI, with its own documentation at `/docs` |
+| `water/links.py`, `water/node.py`, `Dockerfile`, `compose.yaml` | each site as a container: real link delays, least privilege, an agreed start time |
 | `water/demo.py` | the one-process federation demo |
-| `tests/` | 77 tests; `fixtures/` trace samples and where they came from |
+| `tests/` | 107 tests; `fixtures/` trace samples and where they came from |
 
 The sections below go from one decision, to its evaluation, to trust, to many sites, to separate
-processes.
+processes, to containers.
 
 ## What it does
 
@@ -126,9 +134,10 @@ missing piece: verification or trust signals about nodes, independent of what th
   labelled outcomes with an ECE gate is the next step, not done here.
 - The `liar` scenario shows the limit of self-reported telemetry. Earned trust from placement
   outcomes (below) cuts it sharply, but only after a node has been wrong at least once.
-- Decentralized execution runs in two forms (below): in one process for experiments, and as
-  separate processes talking HTTP on one machine. Not yet across real machines or containers.
-- The sample workflows are plain Python functions, not containers yet.
+- Decentralized execution runs in three forms (below): in one process for experiments, as
+  separate processes talking HTTP, and as one container per site with real link delays. All
+  three run on one machine; not yet across real machines.
+- The sample workflows are plain Python functions run inside each site, not containers of their own.
 - It places **one job at a time** on one node. A workflow made of several parts that exchange
   data while running is not modelled: the intent cannot say whether its parts make a one-way
   hand-off (Niffler-style bulk transfer) or a loop that talks every step (a split CONTROL-CORE
@@ -446,37 +455,39 @@ python -m water.cluster --no-crash
 python -m water.cluster --logs runs/latest   # keep each site's event log and summary.json
 ```
 
-One real run (macOS, Python 3.13), verbatim:
+One real run (macOS, Python 3.13, the standard-library server), verbatim:
 
 ```
 WATER: 4 sites as separate processes, HTTP on 127.0.0.1, 0.1 s per tick; workload seed 1, 60 ticks; hospital-a will be killed 30 ticks in
-  hospital-a  pid 39890   http://127.0.0.1:58618
-  hospital-b  pid 39891   http://127.0.0.1:58619
-  clinic-c    pid 39892   http://127.0.0.1:58620
-  cloud       pid 39893   http://127.0.0.1:58621
-tick 45: killed hospital-a (pid 39890) with SIGKILL
+  hospital-a  pid 26943         http://127.0.0.1:53206
+  hospital-b  pid 26944         http://127.0.0.1:53207
+  clinic-c    pid 26945         http://127.0.0.1:53208
+  cloud       pid 26946         http://127.0.0.1:53209
+tick 45: killed hospital-a (pid 26943) with SIGKILL
 
 | site | submitted | done | review | sent to peers | hosted for peers | failed claims | timed out | messages sent / lost | trust in liar |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | hospital-a (killed) | 27 | 24 | 1 | 0 | 1 | 0 | 0 | 97 / 0 | 0.5 |
-| hospital-b | 49 | 44 | 5 | 5 | 1 | 1 | 0 | 211 / 38 | 0.42 |
-| clinic-c | 51 | 50 | 1 | 2 | 0 | 1 | 0 | 104 / 19 | 0.412 |
-| cloud | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 208 / 38 | 0.5 |
+| hospital-b | 49 | 44 | 5 | 5 | 1 | 1 | 0 | 211 / 36 | 0.42 |
+| clinic-c | 51 | 50 | 1 | 2 | 0 | 1 | 0 | 104 / 18 | 0.411 |
+| cloud | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 208 / 36 | 0.5 |
 
 hospital-a's row is its last /status before it was killed.
 
 Key events (from each site's own log):
   t=20 hospital-a held hospital-a/risk-scoring/0011 for a human: no privacy label
-  t=49 clinic-c suspects hospital-a is down
-  t=49 cloud suspects hospital-a is down
-  t=49 hospital-b suspects hospital-a is down
+  t=52 clinic-c suspects hospital-a is down
+  t=52 hospital-b suspects hospital-a is down
+  t=53 cloud suspects hospital-a is down
 
 Checks:
   PASS  separate processes: 4 processes, 4 ports, 4 answered /health
   PASS  privacy: strict-local jobs run at another site: 0; strict-local MB offered to another site: 0; MB offered by label: {'any': 8000, 'edge-only': 4500}
   PASS  nothing lost: hospital-b: 49 = 44 done + 5 review, 0 left; clinic-c: 51 = 50 done + 1 review, 0 left
-  PASS  crash detected: all 3 live sites suspected hospital-a, 4 to 4 ticks after the crash
+  PASS  crash detected: all 3 live sites suspected hospital-a, 7 to 8 ticks after the crash
   PASS  no false alarms: none
+  PASS  no job ran twice: 93 jobs started at live sites, none twice; late answers: 0
+  PASS  no errors logged: no traceback in any site's log
 
 Logs and summary.json: runs/latest
 ```
@@ -494,9 +505,13 @@ job lands on, how fast trust in the lying node falls, and when the crash is noti
 | jobs lost at live hospitals | 0 | 0 |
 | messages lost | only those addressed to the dead site | only gossip addressed to the dead site |
 
-Real gossip arrives less regularly than the simulator's, so phi accrual learns a wider spread and
-waits a little longer before it suspects a site. That is the detector working as designed, not a
-fault.
+Why the spread: sites gossip every 3 ticks, and phi accrual suspects a peer about 6 to 8 ticks
+after its last gossip arrived. So the time from the kill depends on where the kill lands in that
+rhythm: a site killed just after sending a round of gossip is noticed about 7 ticks later, one
+killed just before it sooner, because its silence began earlier. The launcher kills at tick 45,
+itself a gossip tick, and whether the dying site got that round out first is a matter of
+milliseconds. (An earlier version of this README put the spread down to less regular gossip; the
+logs say it is mostly this.)
 
 **Look inside a running site.** Every site answers on its own port:
 
@@ -512,13 +527,192 @@ run can be checked, not just this one.
 
 What this still does not show:
 
-- **One machine.** Loopback HTTP is real sockets and real serialisation, but not real distance:
-  messages take well under a millisecond. Containers with injected delays (from measured round
-  trips such as the RIPE Atlas numbers above) are the next step.
+- **One machine, no distance.** Loopback HTTP is real sockets and real serialisation, but
+  messages take well under a millisecond. The next section adds containers with real delays.
 - **No authentication.** A site believes the sender named in an envelope if it is a known peer.
   Signed envelopes or mutual TLS come before this leaves a test bed.
 - **A crashed site stays down.** Restarting it, and what it should remember, is not handled yet.
 - **The sample workflows run inside the site's process,** as Python functions, not as containers.
+
+## Each site in its own container, with real network delays
+
+`compose.yaml` runs the same four sites, one container each, on a private Docker network. This is
+the "sample apps (docker, VM…)" shape the WATER threads ask for, and the stack WATER is listed
+with on the healthyinc GitHub profile (Python, Docker, FastAPI):
+
+- **Own container, own address.** Each site has its own hostname and IP address
+  (`10.77.0.11`-`.20`) and talks to the others only over that network.
+- **Real distance.** Each container delays its packets to each peer with Linux traffic control
+  (`tc netem`, `water/links.py`) by half the round trip the demo already assumes, so a round
+  trip takes **40 ms between hospitals and 90 ms to the cloud**, ±10% jitter. The public RIPE
+  Atlas numbers quoted above (31-60 ms from Alaska to Seattle, 100-114 ms to Washington DC)
+  bracket these. Each site measures its own round trip to every peer (one TCP handshake, about
+  once a second) and shows it in `/status`, so the delay is observed, not just configured.
+- **The site API on FastAPI** (`water/api.py`). Same endpoints, checks and answers as the
+  standard-library server: both call one shared set of handlers, and every HTTP test in
+  `tests/test_peer.py` runs against both. FastAPI adds typed request bodies (strict: a version
+  sent as `"1"` is refused, not converted) and interactive documentation at `/docs` on every
+  site.
+- **Least privilege.** A container starts with only `NET_ADMIN`, `SETUID` and `SETGID`, uses
+  `NET_ADMIN` once to set its delays, then switches to an unprivileged user, which drops every
+  capability, before it opens a socket (`water/node.py`). The file system is read-only and
+  `no-new-privileges` is set. `/status` reports the result (`runtime.uid`,
+  `runtime.capabilities`, `0` when none are left), and the launcher checks it.
+- **No site in charge.** A one-shot `clock` container writes the agreed start time and exits.
+  Ports are published on `127.0.0.1` only.
+
+```bash
+docker compose up --build              # each site prints its events; Ctrl-C to stop
+docker compose kill -s KILL hospital-a # in another terminal: pull the plug, watch the others notice
+curl -s 127.0.0.1:8102/status          # what hospital-b knows; open 127.0.0.1:8102/docs for the API
+docker compose down -v
+
+python -m water.cluster --docker       # the crash test in containers, plus a link-delay check
+```
+
+The extra check, **link delays**, compares every round trip a live site measured with the one
+applied. One real run (Docker Desktop on macOS, Python 3.13 in the containers), verbatim:
+
+```
+WATER: 4 sites as separate containers on 10.77.1.0/24, link delays: demo, 0.1 s per tick; workload seed 1, 60 ticks; hospital-a will be killed 30 ticks in
+  hospital-a  container 186e00324dcb  http://127.0.0.1:53146
+  hospital-b  container 32154e27041d  http://127.0.0.1:53147
+  clinic-c    container 1d89267a267b  http://127.0.0.1:53148
+  cloud       container d68bb43044de  http://127.0.0.1:53149
+tick 45: killed hospital-a (container 186e00324dcb) with SIGKILL
+
+| site | submitted | done | review | sent to peers | hosted for peers | failed claims | timed out | messages sent / lost | trust in liar |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| hospital-a (killed) | 27 | 24 | 1 | 0 | 1 | 0 | 0 | 97 / 0 | 0.5 |
+| hospital-b | 49 | 45 | 4 | 6 | 1 | 1 | 0 | 212 / 32 | 0.42 |
+| clinic-c | 51 | 50 | 1 | 2 | 0 | 1 | 0 | 104 / 16 | 0.411 |
+| cloud | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 209 / 32 | 0.5 |
+
+hospital-a's row is its last /status before it was killed.
+
+Round trips each site measured (TCP connect, median ms; applied in brackets):
+  hospital-a  clinic-c 46.12 (40.0), cloud 92.27 (90.0), hospital-b 44.76 (40.0)
+  hospital-b  clinic-c 43.72 (40.0), cloud 90.64 (90.0), hospital-a 39.99 (40.0)
+  clinic-c    cloud 92.9 (90.0), hospital-a 45.04 (40.0), hospital-b 44.34 (40.0)
+  cloud       clinic-c 93.18 (90.0), hospital-a 93.99 (90.0), hospital-b 92.54 (90.0)
+
+Key events (from each site's own log):
+  t=20 hospital-a held hospital-a/risk-scoring/0011 for a human: no privacy label
+  t=52 clinic-c suspects hospital-a is down
+  t=52 hospital-b suspects hospital-a is down
+  t=53 cloud suspects hospital-a is down
+
+Checks:
+  PASS  separate containers: 4 containers, 4 hostnames, 4 ports, 4 answered /health, 4 running as a non-root user with no capabilities
+  PASS  privacy: strict-local jobs run at another site: 0; strict-local MB offered to another site: 0; MB offered by label: {'any': 10000, 'edge-only': 4500}
+  PASS  nothing lost: hospital-b: 49 = 45 done + 4 review, 0 left; clinic-c: 51 = 50 done + 1 review, 0 left
+  PASS  crash detected: all 3 live sites suspected hospital-a, 7 to 8 ticks after the crash
+  PASS  no false alarms: none
+  PASS  no job ran twice: 94 jobs started at live sites, none twice; late answers: 0
+  PASS  no errors logged: no traceback in any site's log
+  PASS  link delays: 6 links measured, each within 11% of the round trip applied
+
+Logs and summary.json: runs/docker
+```
+
+| | separate processes (11 runs) | containers with link delays (9 runs) |
+|---|---:|---:|
+| crash noticed by every live site | 3 to 9 ticks | 7 to 8 ticks |
+| false alarms | 0 | 0 |
+| strict-local jobs that left their hospital | 0 | 0 |
+| jobs lost at live hospitals | 0 | 0 |
+| measured round trip vs applied | - | 0% to 19% above |
+
+9 runs of the final code: 8 with a site killed (hospital-a seven times, one of them on the
+standard-library server; the cloud once) and one with no crash; every check passed in all of them
+(the logs of the runs made before the `no errors logged` check existed were scanned for it
+afterwards: none). A measured round trip is a little above the delay applied, as it should be: it
+also includes the containers' own networking and scheduling. In containers hospital-b finishes 45
+jobs and sends 4 to human review, against 44 and 5 in the simulator and between processes: one job
+fewer is held back as too uncertain to place, most likely because peers' reports arrive at
+different moments over real links (not yet traced to the job). Every job is still accounted for.
+When the cloud was killed, two offers were on their way to it: they timed out and were retried
+elsewhere, with no late answer, because the cloud really was dead. That is what the deadline is
+for.
+
+### What real delay found: a slow peer taken for a dead one
+
+The first container runs passed every check, but hospital-b reported two offers that **timed
+out** and were retried, which never happened between processes. Tracing them led to a bug the
+in-process simulator could not show:
+
+- **The deadline assumed one tick per hop.** An offer was retried after "the longest job + 4
+  ticks". Over 40-90 ms links, an HTTP hop (connection, batching behind the previous request,
+  then the next tick boundary) can take 2 or 3 ticks each way. So a peer that was still running
+  the job was taken for a dead one, and the job was retried elsewhere: it **ran twice**.
+- **A late answer would be read as the answer to the retry.** A job keeps its id across
+  attempts, and an answer only named the job. So a late failure or refusal from the first node
+  would be taken as the answer to the second attempt: the site would try a third time while the
+  second was still running, and then throw the second attempt's own answer away. (The late
+  answers traced in these runs were successes, which happened to be counted once; the code had
+  no way to tell.)
+
+The fix (`federation.py`, `peer.py`, `wire.py` version 2):
+
+- **Every answer names the attempt it answers.** An answer to an attempt already given up on is
+  counted (`late_answers` in `/status`), still counts as evidence about the node that sent it
+  (a node that really failed still loses trust), and finishes the job only if it is a success
+  still waiting for an answer (first success wins). It is never read as the answer to another
+  attempt.
+- **The deadline counts hops in seconds, not ticks:** the longest job, plus one hop each way
+  (`--hop`, 0.3 s by default), plus 2 ticks. At 0.1 s per tick that is 12 ticks instead of 8.
+  The cost: a job offered to a site that has really crashed waits 0.4 s longer before it is
+  retried.
+- **A new check, `no job ran twice`,** counts the jobs started at more than one live site.
+
+Five container runs each, same code, the old deadline reproduced with `--hop 0.1` (one tick
+per hop, 8 ticks in all) against the default `--hop 0.3` (12 ticks):
+
+| | old deadline: 8 ticks | new deadline: 12 ticks |
+|---|---:|---:|
+| offers that timed out, per run | 2 | 0 |
+| late answers, per run | 3 | 0 |
+| jobs that ran twice, per run | 1 | 0 |
+| runs where every check passed | 0 of 5 | 5 of 5 |
+| crash noticed by every live site | 7 to 8 ticks | 7 to 8 ticks |
+
+With the old deadline every other check still passed: no privacy leak, nothing lost. Before the
+new check, the duplicate was silent. Numbering the attempts makes it visible and keeps the
+accounting right; the longer deadline is what stops it. A deadline can only make the mistake
+rarer, never impossible: a peer slower than the deadline is still taken for a dead one, and
+the attempt numbers are what keep that case honest.
+
+A third bug turned up while checking these runs, and it dates from the process step: one
+site's count of lost messages was 0 although it kept gossiping to the dead hospital. The kill
+had landed while hospital-a was answering that site, and the reply was cut short
+(`http.client.IncompleteRead`). The site's sender thread for that peer did not expect that
+error and died, so everything it later queued for that peer was neither sent nor counted. Here
+the peer was dead anyway; but one malformed reply from a live peer would have cut the link for
+good, and that peer would then have suspected a healthy site. A sender now drops the batch,
+counts it as lost and carries on (`test_a_reply_cut_short_is_a_lost_batch_not_a_dead_sender`,
+which fails on the old code); `/status` shows messages still queued; and a new check, **no
+errors logged**, fails any run where a site's log holds a traceback. It was rare (one run in
+about thirty), which is why a check, not luck, has to catch it.
+
+The simulator's outputs are unchanged by these fixes, byte for byte: its deadline already
+included its own simulated delay, its network delivers at tick boundaries, and it has no
+threads to lose. This is the research
+question's own case, a slow peer is not a dead one, and it took real distance to find it.
+
+**CI** builds the image and runs `python -m water.cluster --docker` on GitHub's Linux runner on
+every push, keeping each container's log and `summary.json` as the `container-run` artifact.
+
+What this still does not show:
+
+- **One machine.** The containers share one kernel (on macOS, Docker Desktop's Linux VM). Sites
+  on separate machines would also need synchronised clocks (NTP) and would meet real loss and
+  bandwidth limits; here only delay is emulated, fixed per link.
+- **No authentication.** Still none: a site believes the sender named in an envelope if it is a
+  known peer. Signed envelopes or mutual TLS come next.
+- **A crashed site stays down.** Restarting it, and what it should remember, is not handled yet.
+- **The sample workflows run inside the site's container,** as Python functions. Running each
+  job as its own container would need the site to start containers, which in turn needs access
+  to a container runtime; that is a decision to make with the mentors, not a default.
 
 ## How the numbers are produced, and what they are not
 
@@ -543,11 +737,13 @@ was used. Re-run with `--seed` and `--n` to see the variance.
 | Diomede architecture notes | telemetry that expires (TTL), and the node that passes health checks but refuses work | `telemetry.py`, `simulate.py` `refuser` | `test_freshness_transitions_fresh_stale_expired`, `test_refuser_nodes_report_the_truth_but_still_fail` |
 | Arp et al. (2022) | the "silent misallocation" metric: a failure that passes as success | `simulate.py` | `test_silent_misallocation_counts_only_failures_nobody_flagged` |
 | Alibaba 2018 and Azure 2019 traces | real machine load behind node capacity | `traces.py`, `fixtures/` | `test_scenarios_run_on_trace_and_keep_privacy_invariant` |
-| RIPE Atlas measurements | a check that the demo's assumed delays (40 ms, 90 ms) are in the range of real Alaska links | README note | not in code yet; planned as link delays between containers |
+| RIPE Atlas measurements | a check that the demo's round trips (40 ms, 90 ms) are in the range of real Alaska links; those round trips are now real delays between containers | `links.py` | `test_the_plan_applies_half_of_each_demo_round_trip`, the `link delays` check of `python -m water.cluster --docker` |
+| Hemminger, NetEm (2005) | the Linux network emulator that delays each container's packets to each peer | `links.py` | `test_tc_gives_each_peer_its_own_band_and_leaves_other_traffic_alone`, the `link delays` check |
+| WATER on the healthyinc GitHub profile: Python, Docker, FastAPI | the site API on FastAPI, and each site as a Docker container | `api.py`, `Dockerfile`, `compose.yaml` | every HTTP test in `test_peer.py` runs on both servers; `python -m water.cluster --docker` |
 | Google cluster-data 2011 | a sample is kept, but per-task rows still need aggregating per machine | `fixtures/` | not used yet |
 | Conformal Risk Control; Kwon and Kim (2026) | not used yet: the next step for calibrating the confidence threshold | - | - |
 | Compute-continuum surveys; the edge privacy review | background for the problem, not code | - | - |
-| WATER discussions #2, #3, #7, #9, #10, #15 | scope: tool-agnostic, decentralized, allocation first, sample apps; #15 is the multi-part gap above | `intents.py`, `federation.py` | the tool names appear nowhere in `water/` |
+| WATER discussions #2, #3, #7, #9, #10, #15 | scope: tool-agnostic, decentralized, allocation first, sample apps (docker, VM); #15 is the multi-part gap above | `intents.py`, `federation.py`, `compose.yaml` | the tool names appear nowhere in `water/` |
 
 ## References
 
@@ -570,6 +766,7 @@ Problem framing and lineage
   https://github.com/KathiraveluLab/faultsim
 - Hayashibara, Defago, Yared, Katayama. *The phi accrual failure detector.* IEEE SRDS (2004).
   https://doi.org/10.1109/RELDIS.2004.1353004
+- Hemminger. *Network Emulation with NetEm.* linux.conf.au (2005).
 - RIPE Atlas, RIPE NCC. Public ping measurements 17926453 and 29400470 (summary numbers only).
   https://atlas.ripe.net
 
@@ -616,9 +813,11 @@ python -m pytest
 ruff check . && mypy water tests
 ```
 
-The code itself uses the standard library only. Python 3.12+. CI runs the same checks, plus the
-demo, the simulator, both experiments and the separate-process crash run, on every push, and
-keeps that run's logs as an artifact.
+The allocator, simulator and federation use the standard library only. The FastAPI site API is
+optional (`pip install -e ".[api]"`; the `dev` extra includes it) and is what the containers
+run; without it a site falls back to the standard-library server. Python 3.12+. CI runs the same
+checks, plus the demo, the simulator, both experiments, the separate-process crash run and the
+container crash run, on every push, and keeps the logs of both runs as artifacts.
 
 ## Licence
 
