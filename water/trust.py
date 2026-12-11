@@ -31,6 +31,16 @@ behaved well for a long time and then starts misreporting keeps a high rating fo
 time. Here each past outcome's weight halves every ``half_life_s`` seconds. A side effect is
 deliberate: old failures fade too, so a node that was excluded drifts back towards the
 neutral prior and gets a chance to show it has recovered, instead of being banned forever.
+
+Trust is built in phases, simplest first (healthyinc/WATER#18):
+
+1. Now: local. Each site keeps its own ``TrustLedger`` from its own placements, and nothing is
+   shared. This is the default everywhere.
+2. Planned, only if measured to be needed: sites share what they observed (an outcome on a
+   node), not scores. ``python -m water.experiments learning`` measures the trigger: failures
+   at one site on a node that another site had already stopped trusting.
+3. Later, if ever: stake, ledger and penalties in the style of Viseu or Epicue. ``ViseuPoT``
+   and ``HybridTrust`` are here for comparison only.
 """
 
 from __future__ import annotations
@@ -257,8 +267,9 @@ TRUST_MODELS = ("sonnek", "viseu", "hybrid")
 
 
 def make_trust(name: str, *, half_life_s: float = 600.0) -> TrustModel:
-    """Build a trust model by name: ``sonnek`` (decayed Sonnek, the default), ``viseu`` (Viseu's
-    Proof of Trust) or ``hybrid`` (Viseu's penalty with the ledger's decay)."""
+    """Build a trust model by name: ``sonnek`` (decayed Sonnek, the default and phase 1),
+    ``viseu`` (Viseu's Proof of Trust) or ``hybrid`` (Viseu's penalty with the ledger's decay);
+    the last two are for comparison only."""
     if name == "sonnek":
         return TrustLedger(half_life_s=half_life_s)
     if name == "viseu":

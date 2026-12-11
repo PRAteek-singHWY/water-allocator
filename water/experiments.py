@@ -9,6 +9,12 @@
       A hospital site crashes mid-run in the 3-site federation. No detector (only the telemetry
       TTL) vs a fixed timeout vs phi accrual, at three levels of network jitter, 10 seeds each.
 
+  python -m water.experiments learning
+      Phase 1 trust (each site rates nodes only from its own jobs, nothing shared) in the
+      federation, 10 seeds. For each lying node: how many sites had to learn it separately, how
+      many jobs failed there first, and how many of those failed after another site had already
+      stopped trusting the node: the most that sharing could have saved.
+
 Everything is deterministic for a given seed. No real hospital data is involved.
 """
 
@@ -20,7 +26,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from water.federation import HOSPITALS, Federation, run_demo
+from water.federation import HOSPITALS, Federation, demo_nodes, run_demo
 from water.simulate import Metrics, run_scenario
 from water.traces import TraceFleet, load_normalised
 from water.trust import make_trust
@@ -222,9 +228,77 @@ def render_crash(rows: list[CrashRow], crashed: str = "hospital-a", crash_at: in
     return "\n".join(out)
 
 
+# ---- phase 1: what each site pays for learning alone ---------------------------------------
+
+
+@dataclass
+class LearningRow:
+    node: str
+    learners: list[int]  # sites that sent it at least one job and then stopped trusting it
+    failed: list[int]  # jobs that failed on it, all sites
+    after_first_stop: list[int]  # of those, failed after some other site had stopped trusting it
+    first_stop: list[int]  # tick at which the first site stopped trusting it
+    honest_dropped: list[int]  # (site, honest node) pairs where a site stopped trusting
+
+
+def learning_rows(seeds: Sequence[int] = SEEDS, ticks: int = 60) -> list[LearningRow]:
+    nodes = [n for ns in demo_nodes().values() for n in ns]
+    liars = [n.node_id for n in nodes if n.lies]
+    honest = {n.node_id for n in nodes if not n.lies}
+    rows = {node: LearningRow(node, [], [], [], [], []) for node in liars}
+    for seed in seeds:
+        fed = run_demo(seed, ticks, trust=True, trust_model="sonnek")
+        sites = list(fed.sites.values())
+        dropped = sum(1 for st in sites for node in st.stopped_trusting if node in honest)
+        for node in liars:
+            stops = {
+                st.name: st.stopped_trusting[node] for st in sites if node in st.stopped_trusting
+            }
+            first_site, first = min(stops.items(), key=lambda kv: kv[1]) if stops else ("", 10**9)
+            fails = [
+                (st.name, t) for st in sites for t, n, ok in st.outcome_log if n == node and not ok
+            ]
+            row = rows[node]
+            row.learners.append(len(stops))
+            row.failed.append(len(fails))
+            row.after_first_stop.append(
+                sum(1 for name, t in fails if name != first_site and t > first)
+            )
+            if stops:
+                row.first_stop.append(first)
+            row.honest_dropped.append(dropped)
+    return list(rows.values())
+
+
+def render_learning(rows: list[LearningRow]) -> str:
+    out = [
+        "Phase 1 trust in the 3-hospital + cloud federation: each site rates a node only from the",
+        "jobs it sent there (decayed Sonnek rating), and nothing is shared.",
+        "Averages over seeds 1 to 10.",
+        "",
+        (
+            "| lying node | sites that learned it separately | jobs failed on it "
+            "| failed after another site had already stopped trusting it | honest nodes dropped |"
+        ),
+        "|---|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        out.append(
+            f"| {r.node} | {statistics.mean(r.learners):.1f} | {statistics.mean(r.failed):.1f} "
+            f"| {statistics.mean(r.after_first_stop):.1f} | {statistics.mean(r.honest_dropped):.1f} |"
+        )
+    out += [
+        "",
+        "The fourth column is the most that sharing could save: failures at a site that had not yet",
+        "learned what another site already knew. Sharing would also let one site's wrong or false",
+        "report about a node reach every other site, which this table does not measure.",
+    ]
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="WATER prototype experiments")
-    ap.add_argument("experiment", choices=("trust", "crash"))
+    ap.add_argument("experiment", choices=("trust", "crash", "learning"))
     ap.add_argument("--trace", default=None, help="normalised trace CSV for node load (trust)")
     a = ap.parse_args(argv)
     if a.experiment == "trust":
@@ -232,8 +306,10 @@ def main(argv: list[str] | None = None) -> int:
         if trace:
             print(f"node load: trace-driven from {trace.source}\n")
         print(render_trust(trust_rows(trace=trace)))
-    else:
+    elif a.experiment == "crash":
         print(render_crash(crash_rows()))
+    else:
+        print(render_learning(learning_rows()))
     return 0
 
 

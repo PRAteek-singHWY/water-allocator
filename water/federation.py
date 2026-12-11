@@ -259,6 +259,10 @@ class Site:
         self.review_queue: list[tuple[Job, str]] = []
         self.runs: list[RunRecord] = []
         self.sent_to: dict[str, int] = {}  # node_id -> attempts this site sent there
+        # (tick, node_id, ok) for every outcome this site learned from, and the tick at which it
+        # stopped sending work to a node: what the "learning" experiment reads
+        self.outcome_log: list[tuple[int, str, bool]] = []
+        self.stopped_trusting: dict[str, int] = {}
         self.events: list[str] = []
         self.stats = SiteStats()
 
@@ -477,12 +481,14 @@ class Site:
             self.outputs[job.job_id] = result.output
 
     def _observe(self, node_id: str, ok: bool, now: int) -> None:
+        self.outcome_log.append((now, node_id, ok))
         if not self.trust:
             return
         before = self.trust.rating(node_id, float(now))
         self.trust.observe(node_id, ok, float(now))
         after = self.trust.rating(node_id, float(now))
         if not ok and before >= self.trust.floor > after:
+            self.stopped_trusting.setdefault(node_id, now)
             self.events.append(
                 f"t={now} {self.name} stops sending work to {node_id} "
                 f"(trust {after:.2f} < floor {self.trust.floor})"

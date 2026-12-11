@@ -150,3 +150,21 @@ def test_a_late_success_finishes_the_job_and_the_retry_is_not_counted_again() ->
     a.receive("hospital-b", Result(job.job_id, "b-edge-1", OK, {"n": 1}, attempt=2), now=11)
     assert a.stats.completed == 1 and a.stats.late_answers == 2
     assert any("late answer" in e and "finishes the job" in e for e in a.events)
+
+
+def test_phase_one_trust_is_local_and_its_cost_is_measured() -> None:
+    from water.experiments import learning_rows
+
+    fed = run_demo(1, 60, trust=True, trust_model="sonnek")
+    liar_fails = {
+        name: [t for t, n, ok in st.outcome_log if n == LIAR and not ok]
+        for name, st in fed.sites.items()
+    }
+    # each site learns only from its own jobs: a site that stopped trusting the liar saw it fail
+    for name, st in fed.sites.items():
+        if LIAR in st.stopped_trusting:
+            assert liar_fails[name] and st.stopped_trusting[LIAR] in liar_fails[name]
+    (row,) = learning_rows(seeds=(1, 2, 3))
+    assert row.node == LIAR
+    assert all(a <= f for a, f in zip(row.after_first_stop, row.failed, strict=True))
+    assert row.honest_dropped == [0, 0, 0]

@@ -34,6 +34,7 @@ plug yourself.
 |---|---|---|
 | Can a site stop trusting a node that over-reports its capacity, without re-running jobs? | bad placements 10.8% -> 0.6% on Azure 2019 load and 15.4% -> 1.2% on Alibaba 2018 load (10 seeds each) | `python -m water.experiments trust --trace fixtures/azure2019_normalised.csv` |
 | How does that compare with Viseu's Proof of Trust? | On Azure load both cut bad placements below 1% (Viseu 0.4%, decayed rating 0.6%) and neither shuts out an honest node. On the burstier Alibaba load Viseu reaches 1.0% (decayed 1.2%) but shuts out about 0.5 honest nodes per run (0.7 with no liars); the decayed rating shuts out none | same command for Azure; the Alibaba sample is not committed (no licence), see `fixtures/PROVENANCE.md` to fetch it |
+| Is a site's own experience enough, or do sites need each other's trust? | In the 3-site demo, learning alone costs about 0.1 failed jobs per run that sharing could have saved, and no honest node is dropped, so trust stays local for now (phase 1) | `python -m water.experiments learning` |
 | Do sites notice a crashed peer with no coordinator? | every live site within 3 to 9 ticks, no false alarms, in 11 runs as separate processes; 7 to 8 ticks in containers with 40-90 ms links | `python -m water.cluster`, `python -m water.cluster --docker` |
 | Is a slow peer ever taken for a dead one? | it was: with real delay, one job per run ran twice; fixed, and now checked on every run | `python -m water.cluster --docker` |
 | Does a strict-local job ever leave its hospital? | no, in any run of any command here | all of the above |
@@ -390,6 +391,29 @@ What this shows, and what it does not:
   anchor (measurement 17926453) and 100-114 ms to Washington DC (29400470). Source: RIPE Atlas,
   RIPE NCC, https://atlas.ripe.net. Only these summary numbers are quoted; no RIPE Atlas data is
   stored in this repository.
+
+### Trust in phases: start local
+
+Following the advice in healthyinc/WATER#18 (keep it simple, phase it), trust grows in steps and
+each step has to earn the next:
+
+1. **Local (the default, `--trust-model sonnek`).** Each site rates a node only from the jobs it
+   sent there, (ok + 1) / (total + 2) with older outcomes fading. Nothing is shared.
+2. **Shared observations.** Sites tell each other what they saw ("my job failed on b-edge-2"),
+   not scores. Only worth it if sites keep paying for what another site already learned.
+3. **Something like Viseu or Epicue** (stake, ledger, penalties). Kept here only for comparison
+   (`--trust-model viseu`, `hybrid`).
+
+`python -m water.experiments learning` measures what phase 1 costs in the federation above:
+
+| lying node | sites that learned it separately | jobs failed on it | failed after another site had already stopped trusting it | honest nodes dropped |
+|---|---:|---:|---:|---:|
+| b-edge-2 | 0.2 | 1.5 | 0.1 | 0.0 |
+
+Averages over seeds 1 to 10. The fourth column is the most that phase 2 could save: about one
+failed job in ten runs. At this size, local trust is enough. The demo is small (four sites, one
+lying node, little cross-site work), so this needs measuring again at the number of sites and
+nodes a real deployment would have.
 
 ## When a site crashes: telling dead from slow
 
